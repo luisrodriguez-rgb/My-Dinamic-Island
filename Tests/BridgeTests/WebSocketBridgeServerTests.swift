@@ -629,5 +629,30 @@ struct WebSocketBridgeServerTests {
 
         let cappedTabs = try await waitForValue(in: server.tabUpdates()) { !$0.isEmpty }
         #expect(cappedTabs.count == 200)
+
+        // 4. tabsUpdate sent before hello must be ignored (no lazy duplicate clientId)
+        let noHelloClient = TestWebSocketClient(port: port)
+        defer { noHelloClient.cancel() }
+        try await noHelloClient.connect()
+        try await noHelloClient.send(.tabsUpdate(
+            clientId: "ext-cap-test",
+            tabs: [WireTab(tabId: 999, windowId: 1, title: "Spoof", audible: true)]
+        ))
+        try await Task.sleep(for: .milliseconds(100))
+        let stillValidClientTabs = try await waitForValue(in: server.tabUpdates()) { !$0.isEmpty }
+        #expect(!stillValidClientTabs.contains(where: { $0.tabId == 999 }))
+
+        // 5. Invalid hello version closes session cleanly
+        let badVersionClient = TestWebSocketClient(port: port)
+        defer { badVersionClient.cancel() }
+        try await badVersionClient.connect()
+        try await badVersionClient.send(.hello(version: 99, clientId: "bad-ver", browserName: "Chrome"))
+        var receivedClose = false
+        do {
+            _ = try await badVersionClient.receiveServerMessage(timeout: .seconds(2))
+        } catch {
+            receivedClose = true
+        }
+        #expect(receivedClose)
     }
 }

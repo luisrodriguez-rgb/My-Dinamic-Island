@@ -7,19 +7,24 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     private struct ClientSession {
         let id: UUID
         let connection: NWConnection
+        let connectedAt: Date = Date()
         var isReady: Bool = false
         var clientId: String?
         var browserName: String?
         var tabs: [Int: BrowserTab] = [:]
         var lastSeen: Date = Date()
+        var lastPingSent: Date?
     }
 
     private enum ListenerSetupError: Error {
         case invalidPort(UInt16)
     }
 
-    private static let heartbeatIntervalSeconds = 20
+    private static let heartbeatSweepIntervalSeconds = 10
+    private static let pingIntervalSeconds: TimeInterval = 20
+    private static let handshakeTimeoutSeconds: TimeInterval = 10
     private static let heartbeatTimeoutSeconds: TimeInterval = 65
+    private static let supportedProtocolVersion = 1
     private static let maxWebSocketMessageSize = 256 * 1024
     private static let maxConnections = 16
     private static let maxTabsPerClient = 200
@@ -88,7 +93,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         wsOptions.maximumMessageSize = Self.maxWebSocketMessageSize
         let allowedSchemes = self.allowedOriginSchemes
         wsOptions.setClientRequestHandler(queue) { [weak self] _, headers in
-            guard let self, self.canAcceptAnotherConnection() else {
+            guard let self, self.isListenerRunning() else {
                 return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
             }
             let origin = headers.first {
@@ -120,8 +125,8 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         let newTimerID = UUID()
         let newTimer = DispatchSource.makeTimerSource(queue: queue)
         newTimer.schedule(
-            deadline: .now() + .seconds(Self.heartbeatIntervalSeconds),
-            repeating: .seconds(Self.heartbeatIntervalSeconds),
+            deadline: .now() + .seconds(Self.heartbeatSweepIntervalSeconds),
+            repeating: .seconds(Self.heartbeatSweepIntervalSeconds),
             leeway: .seconds(1)
         )
         newTimer.setEventHandler { [weak self, newTimerID] in
@@ -387,7 +392,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
     private func processClientMessage(_ message: ClientMessage, from sessionID: UUID) {
         switch message {
-        case let .hello(_, clientId, browserName):
+        case let .hello(version, rawClientId, browserName):
+            let clientId = rawClientId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard version == Self.supportedProtocolVersion,
+                  !clientId.isEmpty,
+                  clientId.count <= 128 else {
+                cleanupSession(sessionID: sessionID, cancelConnection: true)
+                return
+            }
+
             var replacedConnection: NWConnection?
 
             stateLock.lock()
@@ -411,7 +424,9 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             }
 
             session.clientId = clientId
-            session.browserName = browserName
+            session.browserName = browserName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                ? "Browser"
+                : browserName
             session.lastSeen = Date()
             sessions[sessionID] = session
             clientIndex[clientId] = sessionID
@@ -424,28 +439,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             stateLock.unlock()
 
             replacedConnection?.cancel()
-            send(.welcome(version: 1, serverName: "My-Sound"), on: connection, sessionID: sessionID)
+            send(.welcome(version: Self.supportedProtocolVersion, serverName: "My-Sound"), on: connection, sessionID: sessionID)
             send(.requestSync, on: connection, sessionID: sessionID)
 
         case let .tabsUpdate(clientId, wireTabs):
             stateLock.lock()
-            guard isStarted, var session = sessions[sessionID] else {
-                stateLock.unlock()
-                return
-            }
-
-            if session.clientId == nil {
-                session.clientId = clientId
-                if session.browserName == nil {
-                    session.browserName = "Browser"
-                }
-                if clientIndex[clientId] == nil {
-                    clientIndex[clientId] = sessionID
-                }
-            }
-
-            let effectiveClientId = session.clientId ?? clientId
-            guard effectiveClientId == clientId else {
+            guard isStarted,
+                  var session = sessions[sessionID],
+                  let effectiveClientId = session.clientId,
+                  effectiveClientId == clientId else {
                 stateLock.unlock()
                 return
             }
@@ -467,13 +469,10 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
         case let .tabState(clientId, tabId, gain, muted, captureState, errorMessage):
             stateLock.lock()
-            guard isStarted, var session = sessions[sessionID] else {
-                stateLock.unlock()
-                return
-            }
-
-            let effectiveClientId = session.clientId ?? clientId
-            guard effectiveClientId == clientId else {
+            guard isStarted,
+                  var session = sessions[sessionID],
+                  let effectiveClientId = session.clientId,
+                  effectiveClientId == clientId else {
                 stateLock.unlock()
                 return
             }
@@ -511,12 +510,25 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         }
 
         var expiredSessionIDs: [UUID] = []
-        var activeTargets: [(UUID, NWConnection)] = []
-        for session in sessions.values where session.isReady {
+        var pingTargets: [(UUID, NWConnection)] = []
+
+        for (sessionID, var session) in sessions {
+            if !session.isReady {
+                if now.timeIntervalSince(session.connectedAt) > Self.handshakeTimeoutSeconds {
+                    expiredSessionIDs.append(sessionID)
+                }
+                continue
+            }
+
             if now.timeIntervalSince(session.lastSeen) > Self.heartbeatTimeoutSeconds {
-                expiredSessionIDs.append(session.id)
-            } else {
-                activeTargets.append((session.id, session.connection))
+                expiredSessionIDs.append(sessionID)
+                continue
+            }
+
+            if now.timeIntervalSince(session.lastPingSent ?? .distantPast) >= Self.pingIntervalSeconds {
+                session.lastPingSent = now
+                sessions[sessionID] = session
+                pingTargets.append((sessionID, session.connection))
             }
         }
         stateLock.unlock()
@@ -525,17 +537,17 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             cleanupSession(sessionID: expiredID, cancelConnection: true)
         }
 
-        guard !activeTargets.isEmpty else { return }
+        guard !pingTargets.isEmpty else { return }
         let pingMessage = ServerMessage.ping(timestamp: Int64(now.timeIntervalSince1970))
-        for (sessionID, connection) in activeTargets {
+        for (sessionID, connection) in pingTargets {
             send(pingMessage, on: connection, sessionID: sessionID)
         }
     }
 
-    private func canAcceptAnotherConnection() -> Bool {
+    private func isListenerRunning() -> Bool {
         stateLock.lock()
         defer { stateLock.unlock() }
-        return isStarted && sessions.count <= Self.maxConnections
+        return isStarted
     }
 
     internal static func isAllowedOrigin(
