@@ -1,4 +1,4 @@
-import { clampMediaSeconds } from "./gainLogic";
+import { clampMediaSeconds, isControllableMediaDescriptor } from "./gainLogic";
 import type {
   ContentMediaSnapshot,
   ContentRequest,
@@ -45,7 +45,26 @@ function collectMediaElements(
   return found;
 }
 
+function hasMediaSessionTitle(): boolean {
+  if (typeof navigator === "undefined") {
+    return false;
+  }
+  const title = navigator.mediaSession?.metadata?.title;
+  return typeof title === "string" && title.trim().length > 0;
+}
+
 function isControllableMediaElement(el: HTMLMediaElement): boolean {
+  const hasMediaSession = hasMediaSessionTitle();
+  if (
+    !isControllableMediaDescriptor({
+      hasSrcObject: el.srcObject != null,
+      duration: el.duration,
+      paused: el.paused,
+      hasMediaSession,
+    })
+  ) {
+    return false;
+  }
   if (hasVolumeOverride || everHadAudibleMedia) {
     return true;
   }
@@ -90,8 +109,17 @@ function pickPrimaryMediaElement(includeSilentFallback = false): HTMLMediaElemen
   if (all.length === 0) {
     return null;
   }
-  const candidates = all.filter(isControllableMediaElement);
-  const pool = candidates.length > 0 ? candidates : (includeSilentFallback ? all : []);
+  const hasMediaSession = hasMediaSessionTitle();
+  const nonCallElements = all.filter((el) =>
+    isControllableMediaDescriptor({
+      hasSrcObject: el.srcObject != null,
+      duration: el.duration,
+      paused: el.paused,
+      hasMediaSession,
+    })
+  );
+  const candidates = nonCallElements.filter(isControllableMediaElement);
+  const pool = candidates.length > 0 ? candidates : (includeSilentFallback ? nonCallElements : []);
   if (pool.length === 0) {
     return null;
   }

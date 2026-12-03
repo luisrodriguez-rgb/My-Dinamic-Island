@@ -57,6 +57,7 @@ const tabFrameInfo = new Map<number, Map<number, FrameMediaInfo>>();
 const renderedFavicons = new Map<string, string>();
 const failedFaviconUrls = new Map<string, number>();
 const pendingFaviconRenders = new Set<string>();
+const pendingMediaProbes = new Set<number>();
 
 function getTabGeneration(tabId: number): number {
   return tabGenerations.get(tabId) ?? 0;
@@ -498,6 +499,47 @@ function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
   }
 }
 
+function queueMediaProbes(tabs: readonly chrome.tabs.Tab[]): void {
+  for (const tab of tabs) {
+    if (
+      typeof tab.id !== "number" ||
+      tab.audible !== true ||
+      !tab.url ||
+      !isCapturableTabUrl(tab.url) ||
+      pendingMediaProbes.has(tab.id)
+    ) {
+      continue;
+    }
+    const existing = tabRecords.get(tab.id);
+    if (existing && existing.hasMedia !== undefined) {
+      continue;
+    }
+
+    const tabId = tab.id;
+    const tabUrl = tab.url;
+    const initialMuted = tab.mutedInfo?.muted === true;
+    pendingMediaProbes.add(tabId);
+    void enqueueTabOperation(tabId, async () => {
+      try {
+        const res = await sendToTabContent(
+          tabId,
+          { target: "content", action: "CONTENT_QUERY_MEDIA" },
+          tabUrl
+        );
+        if (res.ok) {
+          const rec = getOrCreateRecord(tabId, initialMuted);
+          if (mergeMediaSnapshot(rec, res.media)) {
+            await persistTabRecords();
+          }
+          scheduleTabsUpdate();
+        }
+      } finally {
+        pendingMediaProbes.delete(tabId);
+      }
+    });
+  }
+}
+
 async function sendTabsUpdate(): Promise<void> {
   await ensureReady();
   if (!ws || ws.readyState !== WebSocket.OPEN) {
@@ -505,6 +547,7 @@ async function sendTabsUpdate(): Promise<void> {
   }
   const tabs = await chrome.tabs.query({});
   queueFaviconRenders(tabs);
+  queueMediaProbes(tabs);
   const wireTabs = mergeWireTabs(tabs, tabRecords, renderedFavicons);
   sendClientMessage({
     type: "tabsUpdate",
@@ -1230,7 +1273,7 @@ async function handleTabUpdated(
         { target: "content", action: "CONTENT_QUERY_MEDIA" },
         liveTab.url
       );
-      if (res.ok && res.media.hasMedia) {
+      if (res.ok) {
         const rec = getOrCreateRecord(tabId, liveTab.mutedInfo?.muted === true);
         if (mergeMediaSnapshot(rec, res.media)) {
           await persistTabRecords();

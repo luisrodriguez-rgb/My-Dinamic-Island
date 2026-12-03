@@ -372,7 +372,7 @@ export function mergeWireTabs(
       captureState: state?.captureState ?? "idle",
       errorMessage: state?.errorMessage ?? null,
       isPlaying: state?.isPlaying ?? (tab.audible === true ? true : null),
-      hasMedia: state?.hasMedia ?? (tab.audible === true ? true : null),
+      hasMedia: state?.hasMedia ?? null,
       currentTime: clampMediaSeconds(state?.currentTime),
       duration: clampMediaSeconds(state?.duration),
       mediaTitle: state?.mediaTitle ?? null,
@@ -567,6 +567,32 @@ export function isGestureRequiredError(error: unknown): boolean {
     lower.includes("user gesture") ||
     lower.includes("activetab")
   );
+}
+
+export interface MediaElementDescriptor {
+  hasSrcObject: boolean;
+  duration: number;
+  paused: boolean;
+  hasMediaSession: boolean;
+}
+
+/**
+ * Determines whether an HTMLMediaElement represents controllable media (video/music/podcast)
+ * rather than a live WebRTC call stream (e.g. Google Meet) or a short notification chime.
+ */
+export function isControllableMediaDescriptor(desc: MediaElementDescriptor): boolean {
+  if (desc.hasSrcObject) {
+    return false;
+  }
+  if (
+    Number.isFinite(desc.duration) &&
+    desc.duration > 0 &&
+    desc.duration < 5.0 &&
+    !desc.hasMediaSession
+  ) {
+    return false;
+  }
+  return true;
 }
 
 /**

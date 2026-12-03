@@ -11,6 +11,7 @@ import {
   computeEffectiveGain,
   detectBrowserName,
   isCapturableTabUrl,
+  isControllableMediaDescriptor,
   isGestureRequiredError,
   isPublicHttpsUrl,
   mergeWireTabs,
@@ -189,7 +190,7 @@ test("mergeWireTabs merges metadata, state, fallbacks, and sorts deterministical
       captureState: "idle",
       errorMessage: null,
       isPlaying: true,
-      hasMedia: true,
+      hasMedia: null,
       currentTime: null,
       duration: null,
       mediaTitle: null,
@@ -309,6 +310,23 @@ test("detectBrowserName, isGestureRequiredError, and isCapturableTabUrl identify
   assert.equal(clampMediaSeconds(1e20), 31_536_000);
   assert.equal(clampMediaSeconds(-10), null);
   assert.equal(clampMediaSeconds(Number.NaN), null);
+
+  assert.equal(
+    isControllableMediaDescriptor({ hasSrcObject: true, duration: Number.NaN, paused: false, hasMediaSession: false }),
+    false
+  );
+  assert.equal(
+    isControllableMediaDescriptor({ hasSrcObject: false, duration: 1.8, paused: false, hasMediaSession: false }),
+    false
+  );
+  assert.equal(
+    isControllableMediaDescriptor({ hasSrcObject: false, duration: 240, paused: false, hasMediaSession: false }),
+    true
+  );
+  assert.equal(
+    isControllableMediaDescriptor({ hasSrcObject: false, duration: 3.0, paused: false, hasMediaSession: true }),
+    true
+  );
 });
 
 test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG icons", () => {
