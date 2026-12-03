@@ -54,6 +54,8 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 open build/MySound.app
 ```
 
+Al abrir `build/MySound.app` (o volver a ejecutar `open build/MySound.app`), el panel del mezclador se abre automáticamente en pantalla. Si el ícono de la barra de menú queda oculto tras el *notch* de un MacBook o un gestor de barra de menú, abre un panel flotante en la esquina superior derecha.
+
 #### Mantener permisos TCC entre recompilaciones
 Por defecto `scripts/bundle-app.sh` firma con firma *ad-hoc* (`-`), cuyo CDHash cambia en cada compilación (macOS puede pedir permiso de captura de audio nuevamente al recompilar). Si tienes un certificado local autofirmado en tu Llavero (*Acceso a Llaveros* → Certificado autofirmado de firma de código) o de Apple Developer, pásalo en `CODESIGN_IDENTITY`:
 
