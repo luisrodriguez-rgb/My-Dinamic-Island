@@ -515,11 +515,44 @@ struct AudioEngineTests {
         #expect(clearedApps.first?.permissionWarning == false)
     }
 
-    @Test("CoreAudioError descriptions and CoreAudioController initial stream emission")
+    @Test("CoreAudioError descriptions, format checks, and CoreAudioController initial stream emission")
     func coreAudioErrorAndControllerInit() async throws {
         let error = CoreAudioError.tapCreationFailed(-66748)
         #expect(error.errorDescription?.contains("-66748") == true)
         #expect(CoreAudioError.missingDefaultOutputDevice.errorDescription != nil)
+        #expect(CoreAudioError.unsupportedStreamFormat(scope: "output").errorDescription?.contains("32-bit") == true)
+
+        let validFloatASBD = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        #expect(CoreAudioHelpers.isSupportedFloat32PCM(validFloatASBD))
+
+        let int16ASBD = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        #expect(!CoreAudioHelpers.isSupportedFloat32PCM(int16ASBD))
+
+        if let defaultOutID = try? CoreAudioHelpers.defaultOutputDeviceID() {
+            // Regression check for HIGH-1: inputBufferCount on output-only or combo devices must never crash or OOB-read.
+            let count = CoreAudioHelpers.inputBufferCount(for: defaultOutID)
+            #expect(count >= 0)
+        }
 
         let controller = CoreAudioController()
         var appIter = controller.appUpdates().makeAsyncIterator()

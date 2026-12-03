@@ -143,6 +143,7 @@ final class ProcessMonitor: @unchecked Sendable {
     // MARK: - Queue-Confined Discovery
 
     private func refreshLocked(forceEmit: Bool) {
+        guard isRunning else { return }
         let objectIDs = (try? CoreAudioHelpers.processObjectList()) ?? []
 
         struct ProcessEntry {

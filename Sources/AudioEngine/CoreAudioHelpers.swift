@@ -14,6 +14,7 @@ public enum CoreAudioError: Error, LocalizedError, Sendable, Equatable {
     case ioProcStartFailed(OSStatus)
     case gainStateAllocationFailed
     case unsupportedOSVersion
+    case unsupportedStreamFormat(scope: String)
 
     public var errorDescription: String? {
         switch self {
@@ -37,6 +38,8 @@ public enum CoreAudioError: Error, LocalizedError, Sendable, Equatable {
             return "Failed to allocate native atomic gain state."
         case .unsupportedOSVersion:
             return "CoreAudio process tapping requires macOS 14.2 or newer."
+        case let .unsupportedStreamFormat(scope):
+            return "Unsupported \(scope) audio format: expected 32-bit native-endian Float Linear PCM."
         }
     }
 }
@@ -228,6 +231,28 @@ enum CoreAudioHelpers {
         return (deviceID, uid)
     }
 
+    /// Translates a persistent device UID to its current `AudioDeviceID`.
+    static func deviceID(forUID uid: String) -> AudioDeviceID? {
+        var address = propertyAddress(selector: kAudioHardwarePropertyTranslateUIDToDevice)
+        var qualifier: CFString = uid as CFString
+        var deviceID = unknownObjectID
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafePointer(to: &qualifier) { qualifierPtr in
+            AudioObjectGetPropertyData(
+                systemObjectID,
+                &address,
+                UInt32(MemoryLayout<CFString>.size),
+                qualifierPtr,
+                &size,
+                &deviceID
+            )
+        }
+        guard status == noErr, deviceID != unknownObjectID else {
+            return nil
+        }
+        return deviceID
+    }
+
     /// Returns the total number of audio buffers on the input scope of `deviceID`.
     /// On combo output+mic devices this is non-zero; output-only devices return `0`.
     static func inputBufferCount(for deviceID: AudioDeviceID) -> UInt32 {
@@ -245,7 +270,7 @@ enum CoreAudioHelpers {
         var mutableAddress = address
         let rawBuffer = UnsafeMutableRawPointer.allocate(
             byteCount: Int(byteCount),
-            alignment: MemoryLayout<AudioBufferList>.alignment
+            alignment: MemoryLayout<UInt32>.alignment
         )
         defer { rawBuffer.deallocate() }
 
@@ -257,10 +282,93 @@ enum CoreAudioHelpers {
             &size,
             rawBuffer
         )
-        guard status == noErr else {
+        guard status == noErr, Int(size) >= MemoryLayout<UInt32>.size else {
             return 0
         }
-        return rawBuffer.assumingMemoryBound(to: AudioBufferList.self).pointee.mNumberBuffers
+        // Read only the leading UInt32 `mNumberBuffers` field (output-only devices return 4 or 8 bytes < sizeof(AudioBufferList)).
+        return rawBuffer.load(as: UInt32.self)
+    }
+
+    /// Reads the `AudioStreamBasicDescription` for a device scope (e.g. input or output).
+    static func streamFormat(
+        for deviceID: AudioDeviceID,
+        scope: AudioObjectPropertyScope
+    ) -> AudioStreamBasicDescription? {
+        let address = propertyAddress(
+            selector: kAudioDevicePropertyStreamFormat,
+            scope: scope
+        )
+        guard hasProperty(deviceID, address: address) else {
+            return nil
+        }
+        return try? getPropertyData(
+            deviceID,
+            address: address,
+            as: AudioStreamBasicDescription.self
+        )
+    }
+
+    /// Returns true if `asbd` is native-endian 32-bit Float Linear PCM compatible with `CAtomicAudio`.
+    static func isSupportedFloat32PCM(_ asbd: AudioStreamBasicDescription) -> Bool {
+        let isPCM = asbd.mFormatID == kAudioFormatLinearPCM
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let is32Bit = asbd.mBitsPerChannel == 32
+        let isBigEndian = (asbd.mFormatFlags & kAudioFormatFlagIsBigEndian) != 0
+        #if _endian(big)
+        let isNativeEndian = isBigEndian
+        #else
+        let isNativeEndian = !isBigEndian
+        #endif
+        return isPCM && isFloat && is32Bit && isNativeEndian
+    }
+
+    /// Attempts to configure canonical 32-bit native-endian Float PCM virtual format on `deviceID` for `scope`.
+    static func ensureCanonicalFloat32StreamFormat(
+        for deviceID: AudioDeviceID,
+        scope: AudioObjectPropertyScope,
+        scopeLabel: String
+    ) throws {
+        guard let current = streamFormat(for: deviceID, scope: scope) else {
+            return
+        }
+        if isSupportedFloat32PCM(current) {
+            return
+        }
+
+        let channels = max(UInt32(1), current.mChannelsPerFrame)
+        let isNonInterleaved = (current.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let bytesPerFrame = isNonInterleaved
+            ? UInt32(MemoryLayout<Float>.size)
+            : UInt32(MemoryLayout<Float>.size) * channels
+        var desired = AudioStreamBasicDescription(
+            mSampleRate: current.mSampleRate > 0 ? current.mSampleRate : 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked | (isNonInterleaved ? kAudioFormatFlagIsNonInterleaved : 0),
+            mBytesPerPacket: bytesPerFrame,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: bytesPerFrame,
+            mChannelsPerFrame: channels,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+
+        var address = propertyAddress(
+            selector: kAudioDevicePropertyStreamFormat,
+            scope: scope
+        )
+        let status = AudioObjectSetPropertyData(
+            deviceID,
+            &address,
+            0,
+            nil,
+            UInt32(MemoryLayout<AudioStreamBasicDescription>.size),
+            &desired
+        )
+        guard status == noErr,
+              let updated = streamFormat(for: deviceID, scope: scope),
+              isSupportedFloat32PCM(updated) else {
+            throw CoreAudioError.unsupportedStreamFormat(scope: scopeLabel)
+        }
     }
 
     /// Reads the `AudioStreamBasicDescription` produced by a Process Tap object.

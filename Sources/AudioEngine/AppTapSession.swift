@@ -151,14 +151,9 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
         }
         self.tapID = createdTapID
 
-        if let format = CoreAudioHelpers.tapFormat(for: createdTapID) {
-            let isFloatPCM = format.mFormatID == kAudioFormatLinearPCM
-                && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
-            if !isFloatPCM {
-                Self.logger.warning(
-                    "Unexpected tap stream format for \(self.appName, privacy: .public): formatID=\(format.mFormatID), flags=\(format.mFormatFlags)"
-                )
-            }
+        if let format = CoreAudioHelpers.tapFormat(for: createdTapID),
+           !CoreAudioHelpers.isSupportedFloat32PCM(format) {
+            throw CoreAudioError.unsupportedStreamFormat(scope: "tap")
         }
 
         // 3. Resolve default output device ID/UID and construct the private aggregate device dictionary.
@@ -166,8 +161,9 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
         if let explicitOutputDeviceID, let explicitOutputUID {
             resolvedOutput = (explicitOutputDeviceID, explicitOutputUID)
         } else if let explicitOutputUID {
-            let fallbackDeviceID = (try? CoreAudioHelpers.defaultOutputDeviceID()) ?? CoreAudioHelpers.unknownObjectID
-            resolvedOutput = (fallbackDeviceID, explicitOutputUID)
+            let translatedID = CoreAudioHelpers.deviceID(forUID: explicitOutputUID)
+                ?? CoreAudioHelpers.unknownObjectID
+            resolvedOutput = (translatedID, explicitOutputUID)
         } else {
             resolvedOutput = try CoreAudioHelpers.defaultOutputDeviceUID()
         }
@@ -201,6 +197,18 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
             throw CoreAudioError.aggregateDeviceCreationFailed(aggStatus)
         }
         self.aggregateDeviceID = createdAggregateID
+
+        // Ensure both input (tap) and output streams use canonical 32-bit native-endian Float PCM.
+        try CoreAudioHelpers.ensureCanonicalFloat32StreamFormat(
+            for: createdAggregateID,
+            scope: kAudioDevicePropertyScopeInput,
+            scopeLabel: "aggregate input"
+        )
+        try CoreAudioHelpers.ensureCanonicalFloat32StreamFormat(
+            for: createdAggregateID,
+            scope: kAudioDevicePropertyScopeOutput,
+            scopeLabel: "aggregate output"
+        )
 
         // Skip any hardware input (microphone) buffers from combo devices so IOProc reads only the Process Tap.
         let hardwareInputBuffers = resolvedOutput.deviceID != CoreAudioHelpers.unknownObjectID

@@ -39,7 +39,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
     private var activeSessions: [String: any TapSessionManaging] = [:]
     private var pendingTeardowns: [String: DispatchWorkItem] = [:]
     private var tapErrors: [String: String] = [:]
-    private var permissionWarningApps: Set<String> = []
+    private var permissionWarningApps: [String: String] = [:]
     private var lastPermissionStatus: AudioPermissionStatus = .unknown
 
     public init() {
@@ -90,6 +90,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             activeSessions.removeAll()
             tapErrors.removeAll()
             permissionWarningApps.removeAll()
+            reconcilePermissionStatusLocked(grantedFallback: false)
             currentOutputDeviceID = nil
             currentOutputDeviceUID = nil
             isStarted = false
@@ -151,10 +152,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             self.tapErrors.removeAll()
             self.permissionWarningApps.removeAll()
 
-            if case .possiblyDenied = self.lastPermissionStatus {
-                self.updatePermissionStatusLocked(.unknown)
-            }
-
+            self.reconcilePermissionStatusLocked(grantedFallback: false)
             self.emitAppsLocked(force: true)
         }
     }
@@ -295,7 +293,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             if let session = activeSessions.removeValue(forKey: terminatedID) {
                 session.teardownSync()
             }
-            permissionWarningApps.remove(terminatedID)
+            permissionWarningApps.removeValue(forKey: terminatedID)
             tapErrors.removeValue(forKey: terminatedID)
         }
 
@@ -305,6 +303,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         }
 
         reconcileAllSessionsLocked()
+        reconcilePermissionStatusLocked(grantedFallback: false)
         emitAppsLocked(force: false)
     }
 
@@ -325,9 +324,11 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             session.teardownSync()
         }
         activeSessions.removeAll()
+        permissionWarningApps.removeAll()
         tapErrors.removeAll()
 
         reconcileAllSessionsLocked()
+        reconcilePermissionStatusLocked(grantedFallback: false)
         emitAppsLocked(force: true)
     }
 
@@ -345,14 +346,15 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             if let existing = activeSessions.removeValue(forKey: process.id) {
                 existing.teardownSync()
             }
-            permissionWarningApps.remove(process.id)
+            permissionWarningApps.removeValue(forKey: process.id)
             tapErrors.removeValue(forKey: process.id)
             return
         }
 
         if !desired.requiresTap {
             tapErrors.removeValue(forKey: process.id)
-            permissionWarningApps.remove(process.id)
+            permissionWarningApps.removeValue(forKey: process.id)
+            reconcilePermissionStatusLocked(grantedFallback: false)
             if let existing = activeSessions[process.id] {
                 // Immediately pass unity audio lock-free and debounce teardown to avoid glitches while scrubbing across 100%.
                 existing.setGain(GainLimits.unity)
@@ -429,7 +431,8 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             guard !desired.requiresTap else { return }
             if let session = self.activeSessions.removeValue(forKey: appID) {
                 session.teardownSync()
-                self.permissionWarningApps.remove(appID)
+                self.permissionWarningApps.removeValue(forKey: appID)
+                self.reconcilePermissionStatusLocked(grantedFallback: false)
                 self.emitAppsLocked(force: false)
             }
         }
@@ -457,18 +460,28 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
 
             switch status {
             case .granted:
-                self.permissionWarningApps.remove(appID)
-                if self.permissionWarningApps.isEmpty {
-                    self.updatePermissionStatusLocked(.granted)
-                }
+                self.permissionWarningApps.removeValue(forKey: appID)
+                self.reconcilePermissionStatusLocked(grantedFallback: true)
             case .possiblyDenied(let appName):
-                self.permissionWarningApps.insert(appID)
-                self.updatePermissionStatusLocked(.possiblyDenied(appName: appName))
+                self.permissionWarningApps[appID] = appName
+                self.reconcilePermissionStatusLocked(grantedFallback: false)
             case .unknown:
                 break
             }
 
             self.emitAppsLocked(force: false)
+        }
+    }
+
+    private func reconcilePermissionStatusLocked(grantedFallback: Bool) {
+        if let activeWarning = permissionWarningApps.sorted(by: { $0.key < $1.key }).first {
+            updatePermissionStatusLocked(.possiblyDenied(appName: activeWarning.value))
+            return
+        }
+        if grantedFallback {
+            updatePermissionStatusLocked(.granted)
+        } else if case .possiblyDenied = lastPermissionStatus {
+            updatePermissionStatusLocked(.unknown)
         }
     }
 
@@ -496,7 +509,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                 gain: desired.gain,
                 isMuted: desired.isMuted,
                 isTapActive: hasActiveSession,
-                permissionWarning: permissionWarningApps.contains(process.id),
+                permissionWarning: permissionWarningApps[process.id] != nil,
                 tapError: tapErrors[process.id]
             )
         }
