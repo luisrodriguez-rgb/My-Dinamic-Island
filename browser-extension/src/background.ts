@@ -110,6 +110,9 @@ let offscreenIdleTimer: ReturnType<typeof setTimeout> | null = null;
 let lastSentTabsJson: string | null = null;
 const lastSentTabIds = new Set<number>();
 let creatingOffscreenPromise: Promise<void> | null = null;
+let closingOffscreenPromise: Promise<void> | null = null;
+let offscreenSessionEpoch = 0;
+let pendingOffscreenOps = 0;
 let readyPromise: Promise<void> | null = null;
 let isReady = false;
 
@@ -179,20 +182,41 @@ function hasAnyActiveCapture(): boolean {
 }
 
 function cancelOffscreenIdleClose(): void {
+  offscreenSessionEpoch += 1;
   if (offscreenIdleTimer !== null) {
     clearTimeout(offscreenIdleTimer);
     offscreenIdleTimer = null;
   }
 }
 
+function beginOffscreenOp(): void {
+  pendingOffscreenOps += 1;
+  cancelOffscreenIdleClose();
+}
+
+function endOffscreenOp(): void {
+  pendingOffscreenOps = Math.max(0, pendingOffscreenOps - 1);
+  scheduleOffscreenIdleCheck();
+}
+
 function scheduleOffscreenIdleCheck(): void {
   cancelOffscreenIdleClose();
-  if (pendingFaviconRenders.size > 0 || hasAnyActiveCapture()) {
+  if (
+    pendingFaviconRenders.size > 0 ||
+    pendingOffscreenOps > 0 ||
+    hasAnyActiveCapture()
+  ) {
     return;
   }
+  const scheduledEpoch = offscreenSessionEpoch;
   offscreenIdleTimer = setTimeout(() => {
     offscreenIdleTimer = null;
-    if (pendingFaviconRenders.size > 0 || hasAnyActiveCapture()) {
+    if (
+      offscreenSessionEpoch !== scheduledEpoch ||
+      pendingFaviconRenders.size > 0 ||
+      pendingOffscreenOps > 0 ||
+      hasAnyActiveCapture()
+    ) {
       return;
     }
     void (async () => {
@@ -200,14 +224,36 @@ function scheduleOffscreenIdleCheck(): void {
         if (!(await hasOffscreenDocument())) {
           return;
         }
+        if (
+          offscreenSessionEpoch !== scheduledEpoch ||
+          pendingFaviconRenders.size > 0 ||
+          pendingOffscreenOps > 0 ||
+          hasAnyActiveCapture()
+        ) {
+          return;
+        }
         const check = await sendToOffscreen({
           target: "offscreen",
           action: "GET_CAPTURED_TABS",
         });
-        if (check.ok && (check.capturedTabIds?.length ?? 0) > 0) {
+        if (
+          offscreenSessionEpoch !== scheduledEpoch ||
+          pendingFaviconRenders.size > 0 ||
+          pendingOffscreenOps > 0 ||
+          hasAnyActiveCapture() ||
+          (check.ok && (check.capturedTabIds?.length ?? 0) > 0)
+        ) {
           return;
         }
-        await chrome.offscreen.closeDocument();
+        if (!closingOffscreenPromise) {
+          closingOffscreenPromise = chrome.offscreen
+            .closeDocument()
+            .catch(() => {})
+            .finally(() => {
+              closingOffscreenPromise = null;
+            });
+        }
+        await closingOffscreenPromise;
       } catch {
         // Ignore close errors if already torn down.
       }
@@ -226,6 +272,10 @@ async function hasOffscreenDocument(): Promise<boolean> {
 
 async function ensureOffscreenDocument(): Promise<void> {
   cancelOffscreenIdleClose();
+  if (closingOffscreenPromise) {
+    await closingOffscreenPromise;
+    cancelOffscreenIdleClose();
+  }
   if (await hasOffscreenDocument()) {
     return;
   }
@@ -614,6 +664,7 @@ function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
 
   for (const url of candidates) {
     pendingFaviconRenders.add(url);
+    beginOffscreenOp();
     void (async () => {
       try {
         await ensureOffscreenDocument();
@@ -632,7 +683,7 @@ function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
         recordFailedFavicon(url);
       } finally {
         pendingFaviconRenders.delete(url);
-        scheduleOffscreenIdleCheck();
+        endOffscreenOp();
       }
     })();
   }
@@ -724,24 +775,29 @@ async function captureAndApplyGain(
   record: TabAudioRecord,
   tabUrl?: string | null
 ): Promise<void> {
-  await ensureOffscreenDocument();
-  // Obtain streamId and establish the offscreen pipeline BEFORE touching page/tab mute or unity volume.
-  const streamId = await getTabMediaStreamId(tabId);
-  const effectiveGain = computeEffectiveGain(record.gain, record.muted);
-  const response = await sendToOffscreen({
-    target: "offscreen",
-    action: "CAPTURE_AND_SET_GAIN",
-    tabId,
-    streamId,
-    gain: effectiveGain,
-  });
+  beginOffscreenOp();
+  try {
+    await ensureOffscreenDocument();
+    // Obtain streamId and establish the offscreen pipeline BEFORE touching page/tab mute or unity volume.
+    const streamId = await getTabMediaStreamId(tabId);
+    const effectiveGain = computeEffectiveGain(record.gain, record.muted);
+    const response = await sendToOffscreen({
+      target: "offscreen",
+      action: "CAPTURE_AND_SET_GAIN",
+      tabId,
+      streamId,
+      gain: effectiveGain,
+    });
 
-  if (!response.ok) {
-    throw new Error(response.error);
+    if (!response.ok) {
+      throw new Error(response.error);
+    }
+
+    record.captureState = "active";
+    record.errorMessage = null;
+  } finally {
+    endOffscreenOp();
   }
-
-  record.captureState = "active";
-  record.errorMessage = null;
   await clearTabBadge(tabId);
 
   // Now that GainNode owns scaling/muting cleanly, remove any prior 0-click attenuation/mute.

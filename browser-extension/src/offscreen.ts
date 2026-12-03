@@ -201,11 +201,13 @@ async function captureAndSetGain(tabId: number, streamId: string, gain: number):
       } catch {
         // Ignore cleanup failure.
       }
-      await closeSharedAudioContextIfIdle();
       throw error;
     }
   } finally {
     pendingCaptureStarts = Math.max(0, pendingCaptureStarts - 1);
+    if (pipelines.size === 0 && pendingCaptureStarts === 0) {
+      await closeSharedAudioContextIfIdle();
+    }
   }
 }
 
