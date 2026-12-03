@@ -9,14 +9,48 @@ final class GlobalHotKeyManager {
     private static let logger = Logger(subsystem: "com.mysound.app", category: "HotKey")
     private static let hotKeySignature: OSType = 0x4D59_5344 // "MYSD"
 
+    private final class WeakCallbackBox: @unchecked Sendable {
+        weak var manager: GlobalHotKeyManager?
+
+        init(manager: GlobalHotKeyManager) {
+            self.manager = manager
+        }
+    }
+
+    private struct UnsafeSendablePointer<T>: @unchecked Sendable {
+        let value: T
+    }
+
     private final class HandleStorage: @unchecked Sendable {
         var hotKeyRef: EventHotKeyRef?
         var eventHandlerRef: EventHandlerRef?
+        var callbackBoxRef: Unmanaged<WeakCallbackBox>?
 
         deinit {
-            unregister()
+            let hk = hotKeyRef
+            let eh = eventHandlerRef
+            let box = callbackBoxRef
+            hotKeyRef = nil
+            eventHandlerRef = nil
+            callbackBoxRef = nil
+
+            if Thread.isMainThread {
+                if let hk { UnregisterEventHotKey(hk) }
+                if let eh { RemoveEventHandler(eh) }
+                box?.release()
+            } else if hk != nil || eh != nil || box != nil {
+                let hkWrap = hk.map(UnsafeSendablePointer.init)
+                let ehWrap = eh.map(UnsafeSendablePointer.init)
+                let boxWrap = box.map(UnsafeSendablePointer.init)
+                DispatchQueue.main.async {
+                    if let h = hkWrap?.value { UnregisterEventHotKey(h) }
+                    if let e = ehWrap?.value { RemoveEventHandler(e) }
+                    boxWrap?.value.release()
+                }
+            }
         }
 
+        @MainActor
         func unregister() {
             if let hotKeyRef {
                 UnregisterEventHotKey(hotKeyRef)
@@ -25,6 +59,10 @@ final class GlobalHotKeyManager {
             if let eventHandlerRef {
                 RemoveEventHandler(eventHandlerRef)
                 self.eventHandlerRef = nil
+            }
+            if let callbackBoxRef {
+                callbackBoxRef.release()
+                self.callbackBoxRef = nil
             }
         }
     }
@@ -44,7 +82,10 @@ final class GlobalHotKeyManager {
             eventKind: UInt32(kEventHotKeyPressed)
         )
 
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        let box = WeakCallbackBox(manager: self)
+        let retainedBox = Unmanaged.passRetained(box)
+        handles.callbackBoxRef = retainedBox
+        let boxPtr = retainedBox.toOpaque()
         var handlerRef: EventHandlerRef?
         let installStatus = InstallEventHandler(
             GetEventDispatcherTarget(),
@@ -68,20 +109,21 @@ final class GlobalHotKeyManager {
                     return OSStatus(eventNotHandledErr)
                 }
 
-                let manager = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+                let callbackBox = Unmanaged<WeakCallbackBox>.fromOpaque(userData).takeUnretainedValue()
                 Task { @MainActor in
-                    manager.onTrigger()
+                    callbackBox.manager?.onTrigger()
                 }
                 return noErr
             },
             1,
             &eventSpec,
-            selfPtr,
+            boxPtr,
             &handlerRef
         )
 
         guard installStatus == noErr, let handlerRef else {
             Self.logger.error("Failed to install Carbon hotkey handler: \(installStatus)")
+            handles.unregister()
             return
         }
         handles.eventHandlerRef = handlerRef
