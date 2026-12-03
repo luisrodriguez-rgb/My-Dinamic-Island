@@ -7,12 +7,20 @@ import UI
 @MainActor
 private final class NotchIslandPanel: NSPanel {
     var onEscape: (() -> Void)?
+    var onMouseDownInside: (() -> Void)?
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
 
     override func cancelOperation(_ sender: Any?) {
         onEscape?()
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .leftMouseDown {
+            onMouseDownInside?()
+        }
+        super.sendEvent(event)
     }
 }
 
@@ -63,9 +71,11 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
 
     private var isExpanded = false
     private var isPinned = false
+    private var anchoredScreen: NSScreen?
     private var hoverExpandTask: Task<Void, Never>?
     private var hoverCollapseTask: Task<Void, Never>?
     private var observationActive = false
+    private var observationGeneration: UInt64 = 0
 
     init(viewModel: MixerViewModel) {
         self.viewModel = viewModel
@@ -80,8 +90,10 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
 
     func stop() {
         observationActive = false
+        observationGeneration &+= 1
         hoverExpandTask?.cancel()
         hoverCollapseTask?.cancel()
+        anchoredScreen = nil
         panel?.orderOut(nil)
     }
 
@@ -96,6 +108,9 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
     func expand(pinned: Bool) {
         hoverExpandTask?.cancel()
         hoverCollapseTask?.cancel()
+        if anchoredScreen == nil || !(NSScreen.screens.contains { $0 === anchoredScreen }) {
+            anchoredScreen = resolvePreferredScreen()
+        }
         isExpanded = true
         isPinned = pinned
         if pinned {
@@ -109,7 +124,20 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         hoverCollapseTask?.cancel()
         isExpanded = false
         isPinned = false
+        anchoredScreen = nil
         updatePresentation(makeKey: false)
+    }
+
+    private func promoteToPinnedIfHoverExpanded() {
+        guard isExpanded, !isPinned else { return }
+        hoverExpandTask?.cancel()
+        hoverCollapseTask?.cancel()
+        isPinned = true
+        Task { @MainActor [weak self] in
+            guard let self, self.isExpanded, self.isPinned else { return }
+            NSApplication.shared.activate(ignoringOtherApps: true)
+            self.panel?.makeKeyAndOrderFront(nil)
+        }
     }
 
     // MARK: - NSWindowDelegate
@@ -126,11 +154,12 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
     private func startObservingViewModel() {
         guard !observationActive else { return }
         observationActive = true
-        scheduleNextObservationTick()
+        observationGeneration &+= 1
+        scheduleNextObservationTick(generation: observationGeneration)
     }
 
-    private func scheduleNextObservationTick() {
-        guard observationActive else { return }
+    private func scheduleNextObservationTick(generation: UInt64) {
+        guard observationActive, generation == observationGeneration else { return }
         withObservationTracking {
             _ = viewModel.apps
             _ = viewModel.tabs
@@ -139,17 +168,16 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             _ = viewModel.bridgeState
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self, self.observationActive else { return }
+                guard let self, self.observationActive, generation == self.observationGeneration else { return }
                 self.updatePresentation(makeKey: false)
-                self.scheduleNextObservationTick()
+                self.scheduleNextObservationTick(generation: generation)
             }
         }
     }
 
     private func ensurePanel() {
-        guard panel == nil else { return }
+        guard panel == nil, let metrics = currentNotchMetrics() else { return }
 
-        let metrics = currentNotchMetrics()
         let rootView = makeIslandView(metrics: metrics)
         let hosting = NSHostingView(rootView: rootView)
         hosting.translatesAutoresizingMaskIntoConstraints = false
@@ -183,6 +211,9 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         panel.onEscape = { [weak self] in
             self?.collapse()
         }
+        panel.onMouseDownInside = { [weak self] in
+            self?.promoteToPinnedIfHoverExpanded()
+        }
 
         self.panel = panel
         self.containerView = container
@@ -191,9 +222,11 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
 
     private func updatePresentation(makeKey: Bool) {
         ensurePanel()
-        guard let panel, let hosting = hostingView else { return }
+        guard let panel, let hosting = hostingView, let metrics = currentNotchMetrics() else {
+            panel?.orderOut(nil)
+            return
+        }
 
-        let metrics = currentNotchMetrics()
         hosting.rootView = makeIslandView(metrics: metrics)
 
         let targetSize: CGSize
@@ -239,7 +272,17 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             guard isExpanded, !isPinned else { return }
             hoverCollapseTask = Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .milliseconds(380))
+                while let self,
+                      !Task.isCancelled,
+                      self.isExpanded,
+                      !self.isPinned,
+                      NSEvent.pressedMouseButtons != 0 {
+                    try? await Task.sleep(for: .milliseconds(80))
+                }
                 guard !Task.isCancelled, let self, self.isExpanded, !self.isPinned else { return }
+                if let panel = self.panel, panel.frame.contains(NSEvent.mouseLocation) {
+                    return
+                }
                 self.collapse()
             }
         }
@@ -260,24 +303,40 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         )
     }
 
-    private func currentNotchMetrics() -> NotchMetrics {
+    private func hasPhysicalNotch(_ screen: NSScreen) -> Bool {
+        guard let leftArea = screen.auxiliaryTopLeftArea,
+              let rightArea = screen.auxiliaryTopRightArea else {
+            return false
+        }
+        return rightArea.minX > leftArea.maxX
+    }
+
+    private func resolvePreferredScreen() -> NSScreen? {
         let mousePoint = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(mousePoint) })
+        return NSScreen.screens.first(where: { $0.frame.contains(mousePoint) })
+            ?? NSScreen.screens.first(where: { hasPhysicalNotch($0) })
             ?? NSScreen.main
             ?? NSScreen.screens.first
+    }
+
+    private func currentNotchMetrics() -> NotchMetrics? {
+        let screen: NSScreen?
+        if isExpanded,
+           let anchored = anchoredScreen,
+           NSScreen.screens.contains(where: { $0 === anchored }) {
+            screen = anchored
+        } else {
+            screen = resolvePreferredScreen()
+        }
 
         guard let screen else {
-            return NotchMetrics(
-                screen: NSScreen.screens[0],
-                notchSize: CGSize(width: 184, height: 32),
-                hasPhysicalNotch: false
-            )
+            return nil
         }
 
         if let leftArea = screen.auxiliaryTopLeftArea,
            let rightArea = screen.auxiliaryTopRightArea,
            rightArea.minX > leftArea.maxX {
-            let notchWidth = max(160, (rightArea.minX - leftArea.maxX) + 12)
+            let notchWidth = max(160, (rightArea.minX - leftArea.maxX) + 28)
             let notchHeight = max(28, screen.frame.maxY - leftArea.minY)
             return NotchMetrics(
                 screen: screen,
