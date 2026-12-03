@@ -17,7 +17,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     override init() {
         let vm = MixerViewModel(
             audioController: CoreAudioController(),
-            bridgeService: WebSocketBridgeServer()
+            bridgeService: CompositeBridgeService(
+                websocketBridge: WebSocketBridgeServer(),
+                safariBridge: SafariTabBridge()
+            )
         )
         self.viewModel = vm
         self.islandController = NotchIslandController(viewModel: vm)

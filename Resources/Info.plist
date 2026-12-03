@@ -26,6 +26,8 @@
     <string>14.2</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppleEventsUsageDescription</key>
+    <string>My-Sound necesita controlar Safari mediante Eventos Apple para ajustar el volumen, pausar y adelantar cada pestaña individualmente.</string>
     <key>NSAudioCaptureUsageDescription</key>
     <string>My-Sound necesita permiso de captura de audio del sistema para controlar el volumen individual de cada aplicación.</string>
     <key>NSHighResolutionCapable</key>

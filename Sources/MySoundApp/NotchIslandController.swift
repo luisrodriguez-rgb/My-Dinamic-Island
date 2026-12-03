@@ -265,6 +265,7 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             _ = viewModel.permissionStatus
             _ = viewModel.startupError
             _ = viewModel.bridgeState
+            _ = viewModel.safariStatus
             _ = viewModel.selectedMediaTabID
         } onChange: { [weak self] in
             Task { @MainActor [weak self] in
