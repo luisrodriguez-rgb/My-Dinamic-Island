@@ -35,11 +35,19 @@ private final class TestWebSocketClient: @unchecked Sendable {
     private var cancelledIDs: Set<UUID> = []
     private var isClosed = false
 
-    init(port: UInt16, origin: String? = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
+    init(
+        port: UInt16,
+        origin: String? = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        extraHeaders: [(String, String)] = []
+    ) {
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
+        var headers = extraHeaders
         if let origin {
-            wsOptions.setAdditionalHeaders([("Origin", origin)])
+            headers.insert(("Origin", origin), at: 0)
+        }
+        if !headers.isEmpty {
+            wsOptions.setAdditionalHeaders(headers)
         }
         let parameters = NWParameters.tcp
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
@@ -662,5 +670,171 @@ struct WebSocketBridgeServerTests {
             receivedClose = true
         }
         #expect(receivedClose)
+    }
+
+    @Test("TOFU extension pinning locks first extension ID, blocks second, and allows rotation after reset")
+    func tofuExtensionPinningAndReset() async throws {
+        let defaultsKey = "mysound.test.pinned.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: defaultsKey) }
+
+        let server = WebSocketBridgeServer(
+            port: 0,
+            allowedOriginSchemes: ["chrome-extension"],
+            allowedExtensionIDs: nil,
+            pinFirstExtensionOrigin: true,
+            pinnedOriginsDefaultsKey: defaultsKey,
+            authToken: nil
+        )
+        try server.start()
+        defer { server.stop() }
+        guard case let .listening(port, _) = try await waitForValue(in: server.connectionStateUpdates(), matching: {
+            if case .listening = $0 { return true }
+            return false
+        }) else {
+            Issue.record("Server failed to listen")
+            return
+        }
+
+        let originA = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let originB = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        // First extension pins cleanly
+        let clientA1 = TestWebSocketClient(port: port, origin: originA)
+        defer { clientA1.cancel() }
+        try await clientA1.connect()
+        try await clientA1.send(.hello(version: 1, clientId: "ext-a", browserName: "Chrome"))
+        let welcomeA = try await clientA1.receiveServerMessage()
+        guard case .welcome = welcomeA else {
+            Issue.record("Expected welcome for first pinned extension, got \(welcomeA)")
+            return
+        }
+        clientA1.cancel()
+
+        // Different extension ID is rejected while Ext A is pinned
+        let clientB1 = TestWebSocketClient(port: port, origin: originB)
+        defer { clientB1.cancel() }
+        var rejectedB1 = false
+        do {
+            try await clientB1.connect(timeout: .seconds(2))
+        } catch {
+            rejectedB1 = true
+        }
+        #expect(rejectedB1)
+
+        // Reset pinning lets Ext B become the pinned extension, locking out Ext A
+        server.resetPinnedExtensions()
+        let clientB2 = TestWebSocketClient(port: port, origin: originB)
+        defer { clientB2.cancel() }
+        try await clientB2.connect()
+        try await clientB2.send(.hello(version: 1, clientId: "ext-b", browserName: "Brave"))
+        let welcomeB = try await clientB2.receiveServerMessage()
+        guard case .welcome = welcomeB else {
+            Issue.record("Expected welcome for new pinned extension B, got \(welcomeB)")
+            return
+        }
+
+        let clientA2 = TestWebSocketClient(port: port, origin: originA)
+        defer { clientA2.cancel() }
+        var rejectedA2 = false
+        do {
+            try await clientA2.connect(timeout: .seconds(2))
+        } catch {
+            rejectedA2 = true
+        }
+        #expect(rejectedA2)
+    }
+
+    @Test("WebSocket authToken enforces matching hello token and rejects mismatched X-MySound-Token header")
+    func authTokenEnforcement() async throws {
+        let server = WebSocketBridgeServer(
+            port: 0,
+            allowedOriginSchemes: ["chrome-extension"],
+            allowedExtensionIDs: nil,
+            pinFirstExtensionOrigin: false,
+            authToken: "secret-local-token"
+        )
+        try server.start()
+        defer { server.stop() }
+        guard case let .listening(port, _) = try await waitForValue(in: server.connectionStateUpdates(), matching: {
+            if case .listening = $0 { return true }
+            return false
+        }) else {
+            Issue.record("Server failed to listen")
+            return
+        }
+
+        // 1. Wrong upgrade header token fails HTTP upgrade
+        let wrongHeaderClient = TestWebSocketClient(
+            port: port,
+            extraHeaders: [("X-MySound-Token", "wrong-token")]
+        )
+        defer { wrongHeaderClient.cancel() }
+        var rejectedHeader = false
+        do {
+            try await wrongHeaderClient.connect(timeout: .seconds(2))
+        } catch {
+            rejectedHeader = true
+        }
+        #expect(rejectedHeader)
+
+        // 2. No header + hello without token gets closed cleanly
+        let missingHelloTokenClient = TestWebSocketClient(port: port)
+        defer { missingHelloTokenClient.cancel() }
+        try await missingHelloTokenClient.connect()
+        try await missingHelloTokenClient.send(.hello(version: 1, clientId: "unauth", browserName: "Chrome"))
+        var closedMissingToken = false
+        do {
+            _ = try await missingHelloTokenClient.receiveServerMessage(timeout: .seconds(2))
+        } catch {
+            closedMissingToken = true
+        }
+        #expect(closedMissingToken)
+
+        // 3. Matching token in hello succeeds
+        let helloTokenClient = TestWebSocketClient(port: port)
+        defer { helloTokenClient.cancel() }
+        try await helloTokenClient.connect()
+        try await helloTokenClient.send(
+            .hello(version: 1, clientId: "auth-hello", browserName: "Chrome", token: "secret-local-token")
+        )
+        let welcomeHello = try await helloTokenClient.receiveServerMessage()
+        guard case .welcome = welcomeHello else {
+            Issue.record("Expected welcome when hello carries valid token")
+            return
+        }
+
+        // 4. Matching X-MySound-Token header still requires valid token in hello (defense in depth)
+        let headerOnlyClient = TestWebSocketClient(
+            port: port,
+            extraHeaders: [("X-MySound-Token", "secret-local-token")]
+        )
+        defer { headerOnlyClient.cancel() }
+        try await headerOnlyClient.connect()
+        try await headerOnlyClient.send(
+            .hello(version: 1, clientId: "auth-header-only", browserName: "Chrome")
+        )
+        var rejectedHeaderOnly = false
+        do {
+            _ = try await headerOnlyClient.receiveServerMessage(timeout: .seconds(2))
+        } catch {
+            rejectedHeaderOnly = true
+        }
+        #expect(rejectedHeaderOnly)
+
+        // 5. Matching X-MySound-Token header + matching token in hello succeeds
+        let headerAndHelloClient = TestWebSocketClient(
+            port: port,
+            extraHeaders: [("X-MySound-Token", "secret-local-token")]
+        )
+        defer { headerAndHelloClient.cancel() }
+        try await headerAndHelloClient.connect()
+        try await headerAndHelloClient.send(
+            .hello(version: 1, clientId: "auth-both", browserName: "Chrome", token: "secret-local-token")
+        )
+        let welcomeBoth = try await headerAndHelloClient.receiveServerMessage()
+        guard case .welcome = welcomeBoth else {
+            Issue.record("Expected welcome when both upgrade header and hello carry valid token")
+            return
+        }
     }
 }

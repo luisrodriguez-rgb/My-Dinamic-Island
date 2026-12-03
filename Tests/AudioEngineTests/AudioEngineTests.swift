@@ -568,4 +568,208 @@ struct AudioEngineTests {
 
         controller.stop()
     }
+
+    @Test("CAtomicAudio handles non-standard frame counts (1, 67, 513, 4096) in interleaved and planar layouts")
+    func nonStandardFrameCountsAndPlanarSoftClipping() throws {
+        let state = try #require(mysound_gain_state_create(2.0))
+        defer { mysound_gain_state_destroy(state) }
+
+        // Interleaved stereo & mono across odd/prime/standard frame counts.
+        for channelCount in [UInt32(1), UInt32(2)] {
+            for frames in [1, 67, 513, 4096] {
+                let totalSamples = frames * Int(channelCount)
+                var input = (0..<totalSamples).map { idx -> Float in
+                    let phase = Float((idx % 29) - 14) / 14.0 // [-1.0, 1.0]
+                    return phase * 0.95
+                }
+                input[0] = .nan
+                if totalSamples > 2 {
+                    input[totalSamples / 2] = .infinity
+                    input[totalSamples - 1] = -.infinity
+                }
+
+                let output = processSingleBuffer(state: state, input: input, channelCount: channelCount)
+                #expect(output.count == totalSamples)
+                #expect(output[0] == 0.0)
+                if totalSamples > 2 {
+                    #expect(output[totalSamples / 2] == 0.0)
+                    #expect(output[totalSamples - 1] == 0.0)
+                }
+                for sample in output {
+                    #expect(sample.isFinite)
+                    #expect(abs(sample) <= 1.0)
+                }
+            }
+        }
+
+        // Planar stereo (2 independent mBuffers, 1 channel each) across non-standard frame counts.
+        for frames in [1, 67, 513, 4096] {
+            var inL = (0..<frames).map { idx in Float(sin(Double(idx) * 0.25) * 0.92) }
+            var inR = (0..<frames).map { idx in Float(cos(Double(idx) * 0.19) * -0.92) }
+            inL[0] = .nan
+            inR[frames - 1] = .infinity
+
+            var outL = [Float](repeating: 0, count: frames)
+            var outR = [Float](repeating: 0, count: frames)
+            let byteSize = UInt32(frames * MemoryLayout<Float>.stride)
+
+            let inList = AudioBufferList.allocate(maximumBuffers: 2)
+            let outList = AudioBufferList.allocate(maximumBuffers: 2)
+            defer {
+                free(inList.unsafeMutablePointer)
+                free(outList.unsafeMutablePointer)
+            }
+
+            inL.withUnsafeMutableBytes { inLRaw in
+                inR.withUnsafeMutableBytes { inRRaw in
+                    outL.withUnsafeMutableBytes { outLRaw in
+                        outR.withUnsafeMutableBytes { outRRaw in
+                            inList[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: inLRaw.baseAddress)
+                            inList[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: inRRaw.baseAddress)
+                            outList[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: outLRaw.baseAddress)
+                            outList[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: byteSize, mData: outRRaw.baseAddress)
+                            mysound_process_audio_buffers(state, inList.unsafePointer, outList.unsafeMutablePointer)
+                        }
+                    }
+                }
+            }
+
+            #expect(outL[0] == 0.0)
+            #expect(outR[frames - 1] == 0.0)
+            for idx in 0..<frames {
+                #expect(outL[idx].isFinite && abs(outL[idx]) <= 1.0)
+                #expect(outR[idx].isFinite && abs(outR[idx]) <= 1.0)
+            }
+        }
+    }
+
+    @Test("CoreAudioController tears down and rebuilds active sessions across output change, sample-rate change, and wake recovery")
+    func coreAudioControllerWakeSampleRateAndOutputRecovery() async throws {
+        final class MockSession: TapSessionManaging, @unchecked Sendable {
+            private let lock = NSLock()
+            let processObjectIDs: [AudioObjectID]
+            let outputUID: String
+            let initialGain: Float
+            private var _teardownCount = 0
+            private var _latestGain: Float
+
+            init(processObjectIDs: [AudioObjectID], outputUID: String, initialGain: Float) {
+                self.processObjectIDs = processObjectIDs
+                self.outputUID = outputUID
+                self.initialGain = initialGain
+                self._latestGain = initialGain
+            }
+
+            var teardownCount: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return _teardownCount
+            }
+
+            func setGain(_ gain: Float) {
+                lock.lock()
+                _latestGain = gain
+                lock.unlock()
+            }
+
+            func setMuted(_ muted: Bool) {}
+            func updateRunningOutput(_ running: Bool) {}
+
+            func teardownSync() {
+                lock.lock()
+                _teardownCount += 1
+                lock.unlock()
+            }
+        }
+
+        final class HarnessState: @unchecked Sendable {
+            private let lock = NSLock()
+            var device: (deviceID: AudioDeviceID, uid: String) = (1, "speaker-uid-1")
+            var createdSessions: [MockSession] = []
+
+            func append(_ session: MockSession) {
+                lock.lock()
+                createdSessions.append(session)
+                lock.unlock()
+            }
+
+            func snapshot() -> [MockSession] {
+                lock.lock()
+                defer { lock.unlock() }
+                return createdSessions
+            }
+
+            func setDevice(id: AudioDeviceID, uid: String) {
+                lock.lock()
+                device = (id, uid)
+                lock.unlock()
+            }
+
+            func currentDevice() -> (deviceID: AudioDeviceID, uid: String) {
+                lock.lock()
+                defer { lock.unlock() }
+                return device
+            }
+        }
+
+        let harness = HarnessState()
+        let controller = CoreAudioController(
+            defaultOutputProvider: { harness.currentDevice() },
+            sessionFactory: { process, _, outputUID, initialGain, _, _ in
+                let session = MockSession(
+                    processObjectIDs: process.processObjectIDs,
+                    outputUID: outputUID,
+                    initialGain: initialGain
+                )
+                harness.append(session)
+                return session
+            },
+            skipSystemMonitorForTesting: true
+        )
+
+        var appIter = controller.appUpdates().makeAsyncIterator()
+        _ = await nextValue(from: &appIter) // initial empty
+
+        try controller.start()
+        controller.simulateProcessesForTesting([
+            DiscoveredAudioProcess(
+                id: "com.example.player",
+                pid: 4242,
+                processObjectIDs: [101],
+                name: "Player",
+                bundleIdentifier: "com.example.player",
+                isRunningOutput: true
+            ),
+        ])
+        controller.setVolume(forAppID: "com.example.player", gain: 1.55)
+
+        // Synchronize behind async calls via triggerDefaultOutputChangedForTesting
+        harness.setDevice(id: 2, uid: "airpods-uid-2")
+        controller.triggerDefaultOutputChangedForTesting()
+
+        let afterRoute = harness.snapshot()
+        #expect(afterRoute.count == 2)
+        #expect(afterRoute[0].teardownCount == 1)
+        #expect(afterRoute[0].outputUID == "speaker-uid-1")
+        #expect(afterRoute[1].outputUID == "airpods-uid-2")
+        #expect(abs(afterRoute[1].initialGain - 1.55) < 0.001)
+
+        // Nominal sample-rate switch rebuilds taps cleanly
+        controller.triggerNominalSampleRateChangedForTesting()
+        let afterSampleRate = harness.snapshot()
+        #expect(afterSampleRate.count == 3)
+        #expect(afterSampleRate[1].teardownCount == 1)
+
+        // Wake notification rebuilds taps against latest default output device
+        harness.setDevice(id: 3, uid: "dock-uid-3")
+        controller.triggerSystemDidWakeForTesting()
+        let afterWake = harness.snapshot()
+        #expect(afterWake.count == 4)
+        #expect(afterWake[2].teardownCount == 1)
+        #expect(afterWake[3].outputUID == "dock-uid-3")
+        #expect(afterWake[3].teardownCount == 0)
+
+        controller.stop()
+        #expect(afterWake[3].teardownCount == 1)
+    }
 }

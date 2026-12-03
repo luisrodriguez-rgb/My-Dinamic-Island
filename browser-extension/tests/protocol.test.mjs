@@ -376,3 +376,52 @@ test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG 
     assert.equal(png[25], 6);
   }
 });
+
+test("mergeWireTabs handles 50-tab stress batch (35 active + 15 silent) quickly and deterministically", () => {
+  const tabs = [];
+  const states = new Map();
+  const favicons = new Map();
+
+  for (let i = 1; i <= 50; i += 1) {
+    const id = 500 - i; // intentionally reverse ID order to exercise sorting
+    const audible = i <= 30;
+    tabs.push({
+      id,
+      windowId: (i % 3) + 1,
+      title: `Stream ${i}`,
+      url: `https://example.com/watch?v=${i}`,
+      favIconUrl: `https://example.com/favicon-${i}.ico`,
+      audible,
+      mutedInfo: { muted: i % 5 === 0 },
+    });
+    if (i <= 35) {
+      states.set(id, {
+        gain: i % 2 === 0 ? 1.4 : 0.8,
+        muted: false,
+        captureState: audible ? "active" : "idle",
+        errorMessage: null,
+        hasMedia: true,
+        isPlaying: audible,
+        currentTime: i * 10,
+        duration: 600,
+      });
+    }
+    favicons.set(`https://example.com/favicon-${i}.ico`, "data:image/png;base64,iVBOR=");
+  }
+
+  const startMs = performance.now();
+  const merged = mergeWireTabs(tabs, states, favicons);
+  const elapsedMs = performance.now() - startMs;
+
+  assert.equal(merged.length, 35);
+  assert.ok(elapsedMs < 50, `Expected <50ms for 50-tab merge, got ${elapsedMs.toFixed(2)}ms`);
+
+  for (let i = 1; i < merged.length; i += 1) {
+    const prev = merged[i - 1];
+    const curr = merged[i];
+    assert.ok(
+      prev.windowId < curr.windowId || (prev.windowId === curr.windowId && prev.tabId < curr.tabId),
+      "Merged tabs must be sorted deterministically by (windowId, tabId)"
+    );
+  }
+});

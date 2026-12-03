@@ -446,6 +446,68 @@ struct SafariTabBridgeTests {
 
         bridge.stop()
     }
+
+    @Test("SafariTabBridge hides page globals behind Symbol.for and parses supportsBoost + cleanTitle")
+    func symbolIsolationSupportsBoostAndCleanTitle() async throws {
+        let script = SafariTabBridge.embeddedJxaScriptForTesting
+        #expect(script.contains(#"Symbol.for("com.mysound.bridge.v1")"#))
+        #expect(script.contains(#"Symbol.for("com.mysound.state.v1")"#))
+        #expect(script.contains("Object.defineProperty("))
+        #expect(!script.contains("window.__mySound"))
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { true },
+            shouldPollSafari: { true },
+            scriptRunner: { _, _ in
+                SafariScriptResult(
+                    exitCode: 0,
+                    stdout: """
+                    {
+                      "status": "ok",
+                      "tabs": [
+                        {
+                          "tabId": 777,
+                          "windowId": 1,
+                          "tabIndex": 1,
+                          "title": "(8) Amiga Mía - YouTube (Video Oficial)",
+                          "url": "https://www.youtube.com/watch?v=abc",
+                          "audible": true,
+                          "gain": 1.0,
+                          "muted": false,
+                          "captureState": "idle",
+                          "isPlaying": true,
+                          "hasMedia": true,
+                          "supportsBoost": false
+                        }
+                      ]
+                    }
+                    """,
+                    stderr: ""
+                )
+            }
+        )
+
+        let tabBox = StreamBox<[BrowserTab]>()
+        let stream = bridge.tabUpdates()
+        let task = Task {
+            for await tabs in stream {
+                await tabBox.append(tabs)
+            }
+        }
+        defer { task.cancel() }
+
+        try bridge.start()
+        let parsed = await waitUntilCondition { (await tabBox.latest ?? []).count == 1 }
+        #expect(parsed)
+
+        let tab = try #require(await tabBox.latest?.first)
+        #expect(tab.supportsBoost == false)
+        #expect(tab.title == "(8) Amiga Mía - YouTube (Video Oficial)")
+        #expect(tab.cleanTitle == "Amiga Mía - YouTube (Video Oficial)")
+        #expect(BrowserTab.stripNotificationPrefix(from: "   (12) Inbox - Gmail") == "Inbox - Gmail")
+
+        bridge.stop()
+    }
 }
 
 private final class LockValue<T>: @unchecked Sendable {
