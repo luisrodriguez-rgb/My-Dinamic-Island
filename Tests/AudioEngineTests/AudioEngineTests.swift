@@ -563,6 +563,11 @@ struct AudioEngineTests {
         let initialPerm = try #require(await nextValue(from: &permIter))
         #expect(initialPerm == .unknown)
 
+        #expect(ProcessMonitor.isWebKitAudioHelper(bundleID: "com.apple.WebKit.GPU", executablePath: nil))
+        #expect(ProcessMonitor.isWebKitAudioHelper(bundleID: "com.apple.WebKit.WebContent", executablePath: nil))
+        #expect(ProcessMonitor.isWebKitAudioHelper(bundleID: nil, executablePath: "/System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU"))
+        #expect(!ProcessMonitor.isWebKitAudioHelper(bundleID: "com.google.Chrome.helper", executablePath: "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"))
+
         controller.stop()
     }
 }

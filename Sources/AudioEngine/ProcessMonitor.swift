@@ -373,6 +373,21 @@ final class ProcessMonitor: @unchecked Sendable {
         }
 
         let resolvedBundleID = nonEmpty(chosenApp?.bundleIdentifier) ?? coreAudioBundleID
+        if chosenApp?.activationPolicy != .regular,
+           Self.isWebKitAudioHelper(bundleID: resolvedBundleID ?? leafBundleID, executablePath: leafExecPath) {
+            let safariBundleID = (leafExecPath?.contains("Safari Technology Preview") == true)
+                ? "com.apple.SafariTechnologyPreview"
+                : "com.apple.Safari"
+            if let safariApp = NSRunningApplication.runningApplications(withBundleIdentifier: safariBundleID).first {
+                return ResolvedApplication(
+                    id: safariBundleID,
+                    pid: safariApp.processIdentifier,
+                    name: nonEmpty(safariApp.localizedName) ?? "Safari",
+                    bundleIdentifier: safariBundleID
+                )
+            }
+        }
+
         let canonicalID = resolvedBundleID ?? "pid:\(rootPID)"
         let resolvedName = nonEmpty(chosenApp?.localizedName)
             ?? fallbackProcessName(forPID: rootPID, bundleID: resolvedBundleID)
@@ -383,6 +398,16 @@ final class ProcessMonitor: @unchecked Sendable {
             name: resolvedName,
             bundleIdentifier: resolvedBundleID
         )
+    }
+
+    internal static func isWebKitAudioHelper(bundleID: String?, executablePath: String?) -> Bool {
+        if let bundleID, bundleID.hasPrefix("com.apple.WebKit.") {
+            return true
+        }
+        if let executablePath, executablePath.contains("WebKit.framework") {
+            return true
+        }
+        return false
     }
 
     private func shouldGroup(
