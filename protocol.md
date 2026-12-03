@@ -77,7 +77,7 @@ Full snapshot of all currently tracked browser tabs for this client (tabs with `
 }
 ```
 
-Optional media fields on `WireTab` (`isPlaying`, `hasMedia`, `currentTime`, `duration`, `mediaTitle`, `mediaArtist`, `artworkUrl`) power the Dynamic Island **Now Playing** strip. On the macOS side, `BrowserTab.displayDomain` derives a concise domain subtitle (for example `youtube.com` or `meet.google.com`) from `url`.
+Optional media fields on `WireTab` (`isPlaying`, `hasMedia`, `currentTime`, `duration`, `mediaTitle`, `mediaArtist`, `artworkUrl`) power per-tab playback controls and the Dynamic Island **Now Playing** strip. `hasMedia` remains `null` until `content.ts` confirms a controllable HTML5 player via `isControllableMediaDescriptor` (excluding WebRTC `srcObject` call streams like Google Meet and short `< 5 s` notification pings, which still report `hasVolumeTarget: true` internally for 0-click `0.0–1.0` volume scaling). On macOS, `BrowserTab.supportsPlaybackControls` (`hasMedia == true`), `BrowserTab.supportsSeekControls` (`hasMedia == true && (duration ?? 0) >= 15.0`), and `BrowserTab.displayDomain` drive the row UI and concise domain subtitles.
 
 Valid `captureState` values:
 - `"idle"`: Tab is not captured by `tabCapture`; gains in `0.0...1.0` still attenuate immediately via the content script (`CONTENT_SET_VOLUME`) with zero clicks.

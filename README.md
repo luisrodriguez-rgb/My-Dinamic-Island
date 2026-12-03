@@ -1,6 +1,6 @@
 # My-Sound
 
-Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps y **por pestaña de navegador Chromium** mediante una extensión Manifest V3 + Web Audio API, además de controles rápidos **Play / Pause / ±10s** y salto directo a pestaña.
+Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica Liquid Glass integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps y **por pestaña de navegador Chromium** mediante una extensión Manifest V3 + Web Audio API, con controles **Play / Pause / ±10s** por pestaña y salto directo a pestaña.
 
 ---
 
@@ -29,8 +29,8 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 | **MySoundCore** | `Sources/MySoundCore/` | Modelos `Sendable` (`AudioApp`, `BrowserTab`, `GainLimits`), codificación JSON del protocolo (`ClientMessage`, `ServerMessage`) y contratos `AudioControllerProtocol` / `BridgeServiceProtocol`. |
 | **AudioEngine** | `Sources/AudioEngine/` | `ProcessMonitor` (`kAudioHardwarePropertyProcessObjectList`, resolución del proceso responsable para helpers XPC WebKit vía `responsibility_get_pid_responsible_for_pid`, agrupación por app padre y reinicio tras `kAudioHardwarePropertyServiceRestarted`), `AppTapSession` (`CATapDescription` + Aggregate Device privado + validación Float32 PCM + teardown ordenado) y `CoreAudioController`. |
 | **Bridge** | `Sources/Bridge/` | `WebSocketBridgeServer` en `127.0.0.1:48921` con defensa CSWSH (`Origin`), límites de conexiones/mensajes/pestañas, expiración de handshakes incompletos, comandos multimedia (`togglePlayPause`, `seekBy`, `focusTab`) y `StreamBroadcaster` libre de deadlocks. |
-| **UI & MySoundApp** | `Sources/UI/`, `Sources/MySoundApp/` | **Isla Dinámica** flotante sobre el notch (`NotchIslandController`, `NotchIslandView`) visible en todos los Escritorios/Spaces + `MenuBarExtra` clásico, atajo global **`⌃⌥M`** vía Carbon (`GlobalHotKeyManager`, sin permisos de Accesibilidad), sliders `0%–200%` con detent en 100%, tira **Now Playing**, subtítulos limpios por dominio y `SafeFaviconImage` anti-SSRF con streaming acotado. |
-| **Extensión MV3** | `browser-extension/` | Service Worker (`background.ts`), content script multi-frame (`content.ts` para control `0%–100%` con 0 clics y telemetría multimedia), documento Offscreen (`offscreen.ts` con `AudioContext` + `GainNode` + `WaveShaperNode` y rasterización PNG de favicons) y popup de activación (`popup.html`). |
+| **UI & MySoundApp** | `Sources/UI/`, `Sources/MySoundApp/` | **Isla Dinámica Liquid Glass** (`LiquidGlassStyle`, `NotchIslandController`, `NotchIslandView`) con desenfoque nativo `NSVisualEffectView`, animación *spring* en dos fases, cursores `pointingHand` en controles interactivos, atajo global **`⌃⌥M`** vía Carbon (`GlobalHotKeyManager`, sin permisos de Accesibilidad), menú contextual con clic derecho en barra de menú, controles multimedia inline por pestaña, tira **Now Playing** multi-pestaña, subtítulos por dominio y `SafeFaviconImage` anti-SSRF. |
+| **Extensión MV3** | `browser-extension/` | Service Worker (`background.ts`), content script multi-frame (`content.ts` para control `0%–100%` en 0 clics incluso en flujos WebRTC como Meet y detección inteligente `isControllableMediaDescriptor`), documento Offscreen (`offscreen.ts` con `AudioContext` + `GainNode` + `WaveShaperNode` y rasterización PNG de favicons) y popup de activación (`popup.html`). |
 
 ---
 
@@ -50,14 +50,17 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 > **Importante:** No ejecutes la app directamente con `swift run MySoundApp` si quieres probar el audio por aplicación: un binario suelto sin `.app` no tiene `Info.plist` incrustado y macOS denegará `NSAudioCaptureUsageDescription`. Usa siempre el bundle `.app`.
 
 ```bash
-./scripts/bundle-app.sh
-open build/MySound.app
+./scripts/bundle-app.sh --install
+open /Applications/MySound.app
 ```
 
-Al abrir `build/MySound.app`, la app se ubica discretamente en la barra de menú **y** ancla la **Isla Dinámica** alrededor del *notch* de tu MacBook (o como píldora superior centrada en pantallas sin notch), disponible en **todos tus Escritorios / Spaces** y apps en pantalla completa:
-- Cuando hay audio activo, muestra discretas «alas» a los lados del notch con barras animadas.
-- Pasa el cursor por encima, haz clic en el notch o pulsa **`⌃⌥M`** (`Control + Option + M`) para desplegarla.
-- Al interactuar con sliders o botones tras desplegar por hover, la isla queda fijada hasta que pulses `Esc`, **`⌃⌥M`**, el botón cerrar o hagas clic fuera.
+El script genera/empaqueta el ícono nativo **Liquid Glass** (`Resources/AppIcon.icns` vía `scripts/generate-icon.swift`), firma la app e instala `MySound.app` en `/Applications` (o `~/Applications` si no hay permisos) para que aparezca en **Spotlight** y **Aplicaciones**.
+
+Al abrir `/Applications/MySound.app`, la app se ubica en la barra de menú **y** ancla la **Isla Dinámica** exactamente al tamaño físico del *notch* de tu MacBook (o como píldora Liquid Glass centrada en pantallas sin notch), disponible en **todos tus Escritorios / Spaces** y apps en pantalla completa:
+- **En silencio / reposo**: ocupa exactamente el ancho físico del notch (`0 px` adicionales) para no estorbar la barra de menú, con un sutil brillo *glass* en el borde inferior al pasar el cursor.
+- **Con audio activo**: despliega con animación *spring* dos alas compactas en vidrio translúcido (ícono de app/pestaña a la izquierda + ecualizador degradado cian/menta a la derecha).
+- Pasa el cursor, haz clic en el notch o pulsa **`⌃⌥M`** (`Control + Option + M`) para abrirla con efecto elástico; al interactuar tras hover queda fijada hasta pulsar `Esc`, **`⌃⌥M`**, el botón cerrar o hacer clic fuera.
+- **Cómo cerrar My-Sound rápidamente**: por diseño `LSUIElement = true` las utilidades de barra de menú no aparecen en «Forzar salida» (`⌘⌥Esc`); puedes cerrarla en un instante con **clic derecho en el ícono de My-Sound en la barra de menú → Salir de My-Sound**, con **`⌘Q`**, o con el botón **Salir** en el pie de la Isla.
 
 #### Mantener permisos TCC entre recompilaciones
 Por defecto `scripts/bundle-app.sh` firma con firma *ad-hoc* (`-`), cuyo CDHash cambia en cada compilación (macOS puede pedir permiso de captura de audio nuevamente al recompilar). Si tienes un certificado local autofirmado en tu Llavero (*Acceso a Llaveros* → Certificado autofirmado de firma de código) o de Apple Developer, pásalo en `CODESIGN_IDENTITY`:
@@ -88,9 +91,10 @@ Luego cárgala (o recárgala tras recompilar) en Chrome / Arc / Brave / Edge:
 
 ## Uso y Controles
 
-- **Isla Dinámica en el Notch + Barra de Menú**:
+- **Isla Dinámica Liquid Glass en el Notch + Barra de Menú**:
   - **Atajo global `⌃⌥M` (`Control + Option + M`)**: despliega o cierra la Isla Dinámica desde cualquier aplicación o escritorio virtual sin pedir permisos de Accesibilidad y sin chocar con atajos estándar de macOS ni tildes del teclado en español.
-  - **Tira «Now Playing» por pestaña**: pausa o reanuda (`Play/Pause`), retrocede o adelanta (`-10s` / `+10s`), visualiza progreso/carátula y haz clic en la tarjeta o icono de enlace para saltar directo a la ventana y pestaña del navegador (`focusTab`).
+  - **Controles por pestaña + Tira «Now Playing»**: en cualquier pestaña con reproductor real (YouTube, Spotify Web, Vimeo, cursos, etc.) puedes **pausar/reanudar**, **retroceder/adelantar `±10s`** (cuando la duración ≥ 15 s) y ver progreso directamente en cada tarjeta o en la tira superior (con selector `< 1/N >` si tienes varios reproductores). En llamadas WebRTC (Google Meet) o notificaciones cortas (`< 5 s`), se ocultan los botones falsos de pausa/adelanto pero el control de volumen `0%–100%` en 0 clics y el botón Mute siguen funcionando normalmente.
+  - **Diseño Apple Liquid Glass y micro-animaciones**: superficie translúcida con desenfoque detrás de la ventana, reflejo especular en bordes, tarjetas reactivas al pasar el cursor y puntero interactivo (`pointingHand`) sobre botones, íconos y sliders.
 - **Control en 0 clics vs Boost (>100%) en navegador**:
   - **`0%` – `100%` (0 clics)**: atenúa y silencia al instante mediante el content script (`content.ts`) en pestañas e iframes (YouTube, Meet, etc.) sin tocar el ícono de la extensión.
   - **`101%` – `200%` (Boost — 1 clic la primera vez)**: Chrome exige activar `tabCapture` una vez desde el ícono de My-Sound en la barra del navegador cuando subes por encima de `100%`.
