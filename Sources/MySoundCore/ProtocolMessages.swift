@@ -50,8 +50,8 @@ public struct WireTab: Codable, Equatable, Sendable {
         self.errorMessage = errorMessage
         self.isPlaying = isPlaying
         self.hasMedia = hasMedia
-        self.currentTime = currentTime
-        self.duration = duration
+        self.currentTime = GainLimits.clampMediaSeconds(currentTime)
+        self.duration = GainLimits.clampMediaSeconds(duration)
         self.mediaTitle = mediaTitle
         self.mediaArtist = mediaArtist
         self.artworkUrl = artworkUrl

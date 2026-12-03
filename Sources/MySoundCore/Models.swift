@@ -4,10 +4,16 @@ public enum GainLimits {
     public static let min: Float = 0.0
     public static let unity: Float = 1.0
     public static let max: Float = 2.0
+    public static let maxMediaSeconds: Double = 31_536_000.0 // 365 days
 
     public static func clamp(_ value: Float) -> Float {
         guard value.isFinite else { return unity }
         return Swift.min(max, Swift.max(min, value))
+    }
+
+    public static func clampMediaSeconds(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value >= 0 else { return nil }
+        return Swift.min(maxMediaSeconds, value)
     }
 }
 
@@ -116,8 +122,8 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         self.errorMessage = errorMessage
         self.isPlaying = isPlaying
         self.hasMedia = hasMedia
-        self.currentTime = currentTime
-        self.duration = duration
+        self.currentTime = GainLimits.clampMediaSeconds(currentTime)
+        self.duration = GainLimits.clampMediaSeconds(duration)
         self.mediaTitle = mediaTitle
         self.mediaArtist = mediaArtist
         self.artworkUrl = artworkUrl

@@ -104,8 +104,12 @@ struct ProtocolMessagesTests {
             url: "https://www.youtube.com/watch?v=1",
             audible: true,
             isPlaying: true,
-            hasMedia: true
+            hasMedia: true,
+            currentTime: 1e20,
+            duration: -5.0
         )
         #expect(tab.displayDomain == "youtube.com")
+        #expect(tab.currentTime == GainLimits.maxMediaSeconds)
+        #expect(tab.duration == nil)
     }
 }
