@@ -1,4 +1,5 @@
 import AppKit
+import Darwin
 import Foundation
 import MySoundCore
 import os
@@ -87,6 +88,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
     private var cachedTabs: [BrowserTab] = []
     private var locationByTabId: [Int: TabLocation] = [:]
     private var pendingVolumeByTab: [Int: (gain: Float, muted: Bool?)] = [:]
+    private var lastCommandTimeByTab: [Int: ContinuousClock.Instant] = [:]
     private var volumeFlushScheduled = false
 
     public init(
@@ -131,6 +133,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         }
         isStarted = false
         pendingVolumeByTab.removeAll()
+        lastCommandTimeByTab.removeAll()
         volumeFlushScheduled = false
         cachedTabs = []
         locationByTabId.removeAll()
@@ -165,6 +168,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             return
         }
         pendingVolumeByTab[tabId] = (gain: clampedGain, muted: resolvedMute)
+        lastCommandTimeByTab[tabId] = .now
         let shouldSchedule = !volumeFlushScheduled
         volumeFlushScheduled = true
         lock.unlock()
@@ -182,6 +186,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             tab.isMuted = muted
         }
         lock.lock()
+        lastCommandTimeByTab[tabId] = .now
         if let pending = pendingVolumeByTab[tabId] {
             pendingVolumeByTab[tabId] = (gain: pending.gain, muted: muted)
         }
@@ -193,6 +198,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         guard clientId == Self.clientId else { return }
         lock.lock()
         pendingVolumeByTab.removeValue(forKey: tabId)
+        lastCommandTimeByTab[tabId] = .now
         lock.unlock()
         mutateCachedTab(tabId: tabId) { tab in
             tab.gain = GainLimits.unity
@@ -205,6 +211,9 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
     public func toggleTabPlayPause(clientId: String, tabId: Int) {
         guard clientId == Self.clientId else { return }
+        lock.lock()
+        lastCommandTimeByTab[tabId] = .now
+        lock.unlock()
         mutateCachedTab(tabId: tabId) { tab in
             tab.isPlaying = !(tab.isPlaying ?? true)
         }
@@ -214,6 +223,9 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
     public func seekTab(clientId: String, tabId: Int, deltaSeconds: Double) {
         guard clientId == Self.clientId else { return }
         let clampedDelta = ServerMessage.clampedSeekDelta(deltaSeconds)
+        lock.lock()
+        lastCommandTimeByTab[tabId] = .now
+        lock.unlock()
         mutateCachedTab(tabId: tabId) { tab in
             if let current = tab.currentTime {
                 let maxTime = tab.duration ?? GainLimits.maxMediaSeconds
@@ -291,7 +303,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
                 action: "setVolume",
                 tabId: tabId,
                 gain: update.gain,
-                muted: update.muted ?? false,
+                muted: update.muted,
                 deltaSeconds: nil
             )
         }
@@ -475,16 +487,32 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
     }
 
     private func updateConnectedTabs(_ rawTabs: [BrowserTab], locations: [Int: TabLocation]) {
-        let sorted = rawTabs.sorted {
-            ($0.windowId ?? 0, $0.tabId) < ($1.windowId ?? 0, $1.tabId)
-        }
-        let nextStatus = SafariBridgeStatus.connected(tabCount: sorted.count)
+        let now = ContinuousClock.now
+        let nextStatus = SafariBridgeStatus.connected(tabCount: rawTabs.count)
 
         lock.lock()
+        let previousById = Dictionary(uniqueKeysWithValues: cachedTabs.map { ($0.tabId, $0) })
+        let mergedTabs: [BrowserTab] = rawTabs.map { incoming in
+            var tab = incoming
+            let hasPendingVolume = pendingVolumeByTab[tab.tabId] != nil
+            let recentlyMutated = lastCommandTimeByTab[tab.tabId].map { now - $0 < .milliseconds(350) } ?? false
+            if (hasPendingVolume || recentlyMutated), let prev = previousById[tab.tabId] {
+                tab.gain = prev.gain
+                tab.isMuted = prev.isMuted
+                tab.isPlaying = prev.isPlaying
+                tab.currentTime = prev.currentTime
+            }
+            return tab
+        }
+        let sorted = mergedTabs.sorted {
+            ($0.windowId ?? 0, $0.tabId) < ($1.windowId ?? 0, $1.tabId)
+        }
         let tabsChanged = cachedTabs != sorted
         cachedTabs = sorted
         locationByTabId = locations
         currentStatus = nextStatus
+        let liveIds = Set(sorted.map(\.tabId))
+        lastCommandTimeByTab = lastCommandTimeByTab.filter { liveIds.contains($0.key) }
         lock.unlock()
 
         if tabsChanged {
@@ -545,10 +573,6 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         process.standardInput = inPipe
         process.standardOutput = outPipe
         process.standardError = errPipe
-        defer {
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-        }
 
         let doneSem = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in
@@ -558,6 +582,9 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         do {
             try process.run()
         } catch {
+            try? inPipe.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
             return SafariScriptResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
@@ -608,10 +635,20 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         let timedOut = doneSem.wait(timeout: .now() + scriptTimeoutSeconds) == .timedOut
         if timedOut {
             process.terminate()
-            _ = doneSem.wait(timeout: .now() + 0.5)
+            if doneSem.wait(timeout: .now() + 0.3) == .timedOut {
+                let childPid = process.processIdentifier
+                if childPid > 0 {
+                    kill(childPid, SIGKILL)
+                }
+                _ = doneSem.wait(timeout: .now() + 0.3)
+            }
         }
 
-        _ = ioGroup.wait(timeout: .now() + 0.5)
+        let ioFinished = ioGroup.wait(timeout: .now() + 0.5) == .success
+        if ioFinished {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
         let captured = captureBox.snapshot()
         let stdoutStr = String(data: captured.out, encoding: .utf8) ?? ""
         let stderrStr = timedOut ? "Safari script timed out" : (String(data: captured.err, encoding: .utf8) ?? "")
@@ -661,13 +698,12 @@ function evalTabJS(Safari, tab, code) {
 function classifyError(err) {
   var msg = String(err && (err.message || err) || "").toLowerCase();
   var num = err && typeof err.errorNumber === "number" ? err.errorNumber : 0;
-  if (num === -1743 || msg.indexOf("-1743") !== -1 || msg.indexOf("not authorized") !== -1 || msg.indexOf("no está autorizado") !== -1) {
+  if (num === -1743 || msg.indexOf("-1743") !== -1 || msg.indexOf("not authorized to send apple events") !== -1 || msg.indexOf("no está autorizado") !== -1) {
     return "needsAutomationPermission";
   }
   if (msg.indexOf("allow javascript from apple events") !== -1 ||
       msg.indexOf("permitir javascript desde eventos apple") !== -1 ||
-      msg.indexOf("apple events") !== -1 ||
-      num === -1708 || num === -10000) {
+      (msg.indexOf("javascript") !== -1 && (msg.indexOf("apple events") !== -1 || msg.indexOf("eventos apple") !== -1))) {
     return "needsJavaScriptPermission";
   }
   return null;
@@ -683,6 +719,10 @@ var PAGE_COMMAND_FN = function(cmd) {
         muted: false,
         pausedByUser: false,
         boostActive: false,
+        boostPendingResume: false,
+        boostCorsBlocked: false,
+        boostBlockedReason: null,
+        unlockHooked: false,
         hasOverride: false,
         ctx: null,
         gainNode: null,
@@ -782,22 +822,73 @@ var PAGE_COMMAND_FN = function(cmd) {
       return curve;
     }
 
-    function isCorsSafeForWebAudio(el) {
+    function isSafeSourceUrl(rawUrl, el) {
+      if (!rawUrl) return false;
+      if (rawUrl.indexOf("blob:") === 0 || rawUrl.indexOf("data:") === 0) return true;
+      if (el.crossOrigin) return true;
       try {
-        var src = String(el.currentSrc || el.src || "");
-        if (!src || src.indexOf("blob:") === 0 || src.indexOf("data:") === 0) return true;
-        if (el.crossOrigin) return true;
-        var parsed = new URL(src, location.href);
-        return parsed.origin === location.origin;
+        return new URL(rawUrl, location.href).origin === location.origin;
       } catch (e) {
         return false;
       }
+    }
+
+    function isCorsSafeForWebAudio(el) {
+      try {
+        var curSrc = String(el.currentSrc || "").trim();
+        if (curSrc) return isSafeSourceUrl(curSrc, el);
+
+        var directSrc = String(el.src || "").trim();
+        if (directSrc) return isSafeSourceUrl(directSrc, el);
+
+        var sourceEls = el.querySelectorAll("source");
+        if (!sourceEls || sourceEls.length === 0) return false;
+        for (var i = 0; i < sourceEls.length; i++) {
+          var sUrl = String(sourceEls[i].src || "").trim();
+          if (sUrl && !isSafeSourceUrl(sUrl, el)) return false;
+        }
+        return true;
+      } catch (e) {
+        return false;
+      }
+    }
+
+    function attachUnlockListeners() {
+      if (st.unlockHooked) return;
+      st.unlockHooked = true;
+      var onGesture = function() {
+        if (!st.ctx || st.ctx.state === "running") return;
+        st.ctx.resume().then(function() {
+          if (st.ctx && st.ctx.state === "running" && st.gain > 1.005) {
+            applyGainToElements(collectMedia(document, 0));
+          }
+        }).catch(function(){});
+      };
+      document.addEventListener("pointerdown", onGesture, true);
+      document.addEventListener("keydown", onGesture, true);
+      document.addEventListener("click", onGesture, true);
     }
 
     function ensureWebAudioPipeline(elements) {
       try {
         var AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return false;
+
+        var hasCorsEligible = false;
+        for (var c = 0; c < elements.length; c++) {
+          if (st.sources.indexOf(elements[c]) !== -1 || isCorsSafeForWebAudio(elements[c])) {
+            hasCorsEligible = true;
+            break;
+          }
+        }
+        if (!hasCorsEligible) {
+          st.boostCorsBlocked = true;
+          st.boostPendingResume = false;
+          st.boostBlockedReason = "Este reproductor no permite amplificar >100% por CORS (máximo 100%).";
+          return false;
+        }
+        st.boostCorsBlocked = false;
+
         if (!st.ctx) {
           st.ctx = new AC();
           st.gainNode = st.ctx.createGain();
@@ -808,9 +899,25 @@ var PAGE_COMMAND_FN = function(cmd) {
           st.gainNode.connect(shaper);
           shaper.connect(st.ctx.destination);
         }
-        if (st.ctx.state === "suspended" && st.ctx.resume) {
-          st.ctx.resume().catch(function(){});
+
+        if (st.ctx.state !== "running") {
+          attachUnlockListeners();
+          st.boostPendingResume = true;
+          st.boostBlockedReason = "Haz clic brevemente dentro de la pestaña de Safari para habilitar Boost >100%.";
+          if (st.ctx.resume) {
+            st.ctx.resume().then(function() {
+              if (st.ctx && st.ctx.state === "running" && (st.gain > 1.005 || st.boostActive)) {
+                applyGainToElements(collectMedia(document, 0));
+              }
+            }).catch(function(){});
+          }
+          // CRITICAL: Never route createMediaElementSource into a suspended AudioContext (would silence audio).
+          return st.sources.length > 0 && st.boostActive;
         }
+
+        st.boostPendingResume = false;
+        st.boostBlockedReason = null;
+
         var attachedAny = false;
         for (var i = 0; i < elements.length; i++) {
           var el = elements[i];
@@ -834,10 +941,18 @@ var PAGE_COMMAND_FN = function(cmd) {
 
     function applyGainToElements(elements) {
       var effective = st.muted ? 0.0 : Math.min(2.0, Math.max(0.0, st.gain));
+      if (effective <= 1.005) {
+        st.boostPendingResume = false;
+        st.boostCorsBlocked = false;
+        st.boostBlockedReason = null;
+      }
       if (effective > 1.005 || st.boostActive) {
         var ready = ensureWebAudioPipeline(elements);
-        if (ready && st.gainNode && st.ctx) {
+        if (ready && st.gainNode && st.ctx && st.ctx.state === "running") {
           st.boostActive = true;
+          st.boostPendingResume = false;
+          st.boostCorsBlocked = false;
+          st.boostBlockedReason = null;
           st.gainNode.gain.setTargetAtTime(effective, st.ctx.currentTime, 0.015);
           for (var i = 0; i < elements.length; i++) {
             try {
@@ -978,13 +1093,25 @@ var PAGE_COMMAND_FN = function(cmd) {
         }
       }
 
+      var cState = "idle";
+      var errMsg = null;
+      if (st.boostActive) {
+        cState = "active";
+      } else if (st.gain > 1.005 && st.boostPendingResume) {
+        cState = "needsActivation";
+        errMsg = st.boostBlockedReason;
+      } else if (st.gain > 1.005 && st.boostCorsBlocked) {
+        cState = "error";
+        errMsg = st.boostBlockedReason;
+      }
+
       return JSON.stringify({
         tabId: st.tabId,
         audible: hasAnyActiveAudio || (primary ? (!primary.paused && !primary.ended && !st.muted) : false),
         gain: st.gain,
         muted: st.muted,
-        captureState: st.boostActive ? "active" : "idle",
-        errorMessage: null,
+        captureState: cState,
+        errorMessage: errMsg,
         isPlaying: isPlaying,
         hasMedia: Boolean(primary),
         currentTime: curTime,
@@ -1025,6 +1152,7 @@ function run() {
 
   if (payload.action === "poll") {
     var outTabs = [];
+    var sawJSPermissionError = false;
     for (var w = 0; w < windows.length; w++) {
       var win = windows[w];
       var winId = w + 1;
@@ -1042,7 +1170,12 @@ function run() {
           raw = invokePageCommand(Safari, tab, { action: "poll" });
         } catch (err) {
           var errKind = classifyError(err);
-          if (errKind) return JSON.stringify({ status: errKind, tabs: [] });
+          if (errKind === "needsAutomationPermission") {
+            return JSON.stringify({ status: errKind, tabs: [] });
+          }
+          if (errKind === "needsJavaScriptPermission") {
+            sawJSPermissionError = true;
+          }
           continue;
         }
         if (!raw || typeof raw !== "string") continue;
@@ -1079,6 +1212,9 @@ function run() {
         });
       }
     }
+    if (outTabs.length === 0 && sawJSPermissionError) {
+      return JSON.stringify({ status: "needsJavaScriptPermission", tabs: [] });
+    }
     return JSON.stringify({ status: "ok", tabs: outTabs });
   }
 
@@ -1109,6 +1245,7 @@ function run() {
   }
 
   if (!targetTab) {
+    var sawScanJSError = false;
     for (var w2 = 0; w2 < windows.length && !targetTab; w2++) {
       var cWin = windows[w2];
       var cTabs = [];
@@ -1126,9 +1263,17 @@ function run() {
           }
         } catch (err2) {
           var errKind2 = classifyError(err2);
-          if (errKind2) return JSON.stringify({ status: errKind2, tabs: [] });
+          if (errKind2 === "needsAutomationPermission") {
+            return JSON.stringify({ status: errKind2, tabs: [] });
+          }
+          if (errKind2 === "needsJavaScriptPermission") {
+            sawScanJSError = true;
+          }
         }
       }
+    }
+    if (!targetTab && sawScanJSError) {
+      return JSON.stringify({ status: "needsJavaScriptPermission", tabs: [] });
     }
   }
 
