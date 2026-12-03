@@ -372,6 +372,80 @@ struct SafariTabBridgeTests {
         #expect(stayedUnique)
         bridge.stop()
     }
+
+    @Test("SafariTabBridge JXA always uses Safari.doJavaScript and avoids lowercase doJavascript")
+    func jxaUsesProperCamelCaseDoJavaScript() {
+        let script = SafariTabBridge.embeddedJxaScriptForTesting
+        #expect(script.contains("Safari.doJavaScript("))
+        #expect(!script.contains("doJavascript"))
+    }
+
+    @Test("SafariTabBridge gates idle scheduled polls via shouldPollSafari and updates from single-tab command payload")
+    func gatesIdlePollsAndHandlesSingleTabCommandResult() async throws {
+        let allowPoll = LockValue(initial: false)
+        let pollCalls = LockValue(initial: 0)
+        let commandCalls = LockValue(initial: 0)
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { true },
+            shouldPollSafari: { allowPoll.get() },
+            scriptRunner: { _, payloadJSON in
+                if payloadJSON.contains(#""action":"poll""#) {
+                    pollCalls.withLock { $0 += 1 }
+                    if allowPoll.get() {
+                        return SafariScriptResult(
+                            exitCode: 0,
+                            stdout: #"{"status":"ok","tabs":[{"tabId":901,"windowId":1,"tabIndex":1,"title":"Clip","url":"https://www.youtube.com/watch?v=901","audible":true,"gain":1.0,"muted":false,"captureState":"idle","isPlaying":true,"hasMedia":true}]}"#,
+                            stderr: ""
+                        )
+                    }
+                    return SafariScriptResult(exitCode: 0, stdout: #"{"status":"ok","tabs":[]}"#, stderr: "")
+                }
+                commandCalls.withLock { $0 += 1 }
+                return SafariScriptResult(
+                    exitCode: 0,
+                    stdout: #"{"status":"ok","tab":{"tabId":901,"windowId":1,"tabIndex":1,"title":"Clip","url":"https://www.youtube.com/watch?v=901","audible":false,"gain":1.0,"muted":true,"captureState":"idle","isPlaying":false,"hasMedia":true}}"#,
+                    stderr: ""
+                )
+            }
+        )
+
+        let tabBox = StreamBox<[BrowserTab]>()
+        let stream = bridge.tabUpdates()
+        let task = Task {
+            for await tabs in stream {
+                await tabBox.append(tabs)
+            }
+        }
+        defer { task.cancel() }
+
+        try bridge.start()
+        let initialDone = await waitUntilCondition { pollCalls.get() == 1 }
+        #expect(initialDone)
+
+        // With shouldPollSafari == false and no cached tabs, scheduled polls must be skipped completely.
+        bridge.triggerScheduledPollForTesting()
+        #expect(pollCalls.get() == 1)
+
+        // Enabling Safari activity or requesting sync probes Safari immediately.
+        allowPoll.set(true)
+        bridge.triggerScheduledPollForTesting()
+        let gotTab = await waitUntilCondition { (await tabBox.latest ?? []).count == 1 }
+        #expect(gotTab)
+        #expect(pollCalls.get() == 2)
+
+        // Command responses containing `tab` update state directly without a follow-up poll.
+        let pollsBeforeCommand = pollCalls.get()
+        bridge.setTabMuted(clientId: SafariTabBridge.clientId, tabId: 901, muted: true)
+        let commandFinished = await waitUntilCondition {
+            let latest = await tabBox.latest
+            return commandCalls.get() == 1 && latest?.first?.isMuted == true
+        }
+        #expect(commandFinished)
+        #expect(pollCalls.get() == pollsBeforeCommand)
+
+        bridge.stop()
+    }
 }
 
 private final class LockValue<T>: @unchecked Sendable {

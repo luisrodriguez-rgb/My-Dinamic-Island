@@ -27,10 +27,13 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
     private static let logger = Logger(subsystem: "com.mysound.app", category: "SafariBridge")
     private static let safariBundleIdentifier = "com.apple.Safari"
-    private static let normalPollInterval: TimeInterval = 2.0
+    private static let normalPollInterval: TimeInterval = 3.5
     private static let backoffPollInterval: TimeInterval = 8.0
     private static let scriptTimeoutSeconds: TimeInterval = 3.0
     private static let maxOutputBytes = 512 * 1024
+    private static let pollPayloadJSON = #"{"action":"poll"}"#
+    private static let jxaScriptData = Data(jxaScript.utf8)
+    internal static var embeddedJxaScriptForTesting: String { jxaScript }
 
     private struct CommandPayload: Codable {
         let action: String
@@ -66,6 +69,9 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
     private struct JXAResponse: Codable {
         let status: String
         let tabs: [JXAWireTab]?
+        let tab: JXAWireTab?
+        let removedTabId: Int?
+        let errorDetail: String?
     }
 
     private struct TabLocation: Sendable {
@@ -74,12 +80,15 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "com.mysound.bridge.safari")
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private let lock = NSLock()
     private let tabBroadcaster = StreamBroadcaster<[BrowserTab]>(initialValue: [])
     private let connectionBroadcaster = StreamBroadcaster<BridgeConnectionState>(initialValue: .stopped)
     private let safariStatusBroadcaster = StreamBroadcaster<SafariBridgeStatus>(initialValue: .inactive)
 
     private let isSafariRunningCheck: @Sendable () -> Bool
+    private let shouldPollSafariCheck: @Sendable () -> Bool
     private let scriptRunner: @Sendable (_ script: String, _ payloadJSON: String) -> SafariScriptResult
 
     private var isStarted = false
@@ -93,11 +102,13 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
     public init(
         isSafariRunning: (@Sendable () -> Bool)? = nil,
+        shouldPollSafari: (@Sendable () -> Bool)? = nil,
         scriptRunner: (@Sendable (_ script: String, _ payloadJSON: String) -> SafariScriptResult)? = nil
     ) {
         self.isSafariRunningCheck = isSafariRunning ?? {
             !NSRunningApplication.runningApplications(withBundleIdentifier: SafariTabBridge.safariBundleIdentifier).isEmpty
         }
+        self.shouldPollSafariCheck = shouldPollSafari ?? { true }
         self.scriptRunner = scriptRunner ?? { script, payloadJSON in
             SafariTabBridge.runOsascript(script: script, payloadJSON: payloadJSON)
         }
@@ -121,7 +132,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
         connectionBroadcaster.send(.listening(port: 0, connectedClients: 0))
         queue.async { [weak self] in
-            self?.performPollAndScheduleNext()
+            self?.performPollAndScheduleNext(force: true)
         }
     }
 
@@ -174,7 +185,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         lock.unlock()
 
         if shouldSchedule {
-            queue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+            queue.asyncAfter(deadline: .now() + 0.10) { [weak self] in
                 self?.flushPendingVolumes()
             }
         }
@@ -242,7 +253,13 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
     public func requestSync() {
         queue.async { [weak self] in
-            self?.performPollOnce()
+            self?.performPollOnce(force: true)
+        }
+    }
+
+    internal func triggerScheduledPollForTesting() {
+        queue.sync {
+            performPollOnce(force: false)
         }
     }
 
@@ -260,8 +277,8 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
     // MARK: - Polling & Queue Execution
 
-    private func performPollAndScheduleNext() {
-        performPollOnce()
+    private func performPollAndScheduleNext(force: Bool = false) {
+        performPollOnce(force: force)
         scheduleNextPollTimer()
     }
 
@@ -283,7 +300,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now() + interval, repeating: .never)
         timer.setEventHandler { [weak self] in
-            self?.performPollAndScheduleNext()
+            self?.performPollAndScheduleNext(force: false)
         }
         pollTimer = timer
         timer.resume()
@@ -348,23 +365,19 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             muted: muted,
             deltaSeconds: deltaSeconds
         )
-        guard let payloadData = try? JSONEncoder().encode(payload),
+        guard let payloadData = try? encoder.encode(payload),
               let payloadJSON = String(data: payloadData, encoding: .utf8) else {
             return
         }
 
         let result = scriptRunner(Self.jxaScript, payloadJSON)
         handleScriptResult(result, wasPoll: false)
-
-        // Refresh tab states quickly after commands so Play/Pause & Boost status match real DOM state.
-        if action != "focusTab" {
-            performPollOnce()
-        }
     }
 
-    private func performPollOnce() {
+    private func performPollOnce(force: Bool = false) {
         lock.lock()
         let active = isStarted
+        let hasTrackedTabs = !cachedTabs.isEmpty || !pendingVolumeByTab.isEmpty
         lock.unlock()
         guard active else { return }
 
@@ -373,21 +386,11 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             return
         }
 
-        let payload = CommandPayload(
-            action: "poll",
-            tabId: nil,
-            windowId: nil,
-            tabIndex: nil,
-            gain: nil,
-            muted: nil,
-            deltaSeconds: nil
-        )
-        guard let payloadData = try? JSONEncoder().encode(payload),
-              let payloadJSON = String(data: payloadData, encoding: .utf8) else {
+        if !force && !hasTrackedTabs && !shouldPollSafariCheck() {
             return
         }
 
-        let result = scriptRunner(Self.jxaScript, payloadJSON)
+        let result = scriptRunner(Self.jxaScript, Self.pollPayloadJSON)
         handleScriptResult(result, wasPoll: true)
     }
 
@@ -413,11 +416,15 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
 
         let trimmedOut = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let data = trimmedOut.data(using: .utf8),
-              let decoded = try? JSONDecoder().decode(JXAResponse.self, from: data) else {
+              let decoded = try? decoder.decode(JXAResponse.self, from: data) else {
             if !result.stderr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 Self.logger.debug("Safari JXA stderr: \(result.stderr, privacy: .public)")
             }
             return
+        }
+
+        if let errorDetail = decoded.errorDetail, !errorDetail.isEmpty {
+            Self.logger.debug("Safari JXA diagnostic: \(errorDetail, privacy: .public)")
         }
 
         switch decoded.status {
@@ -428,6 +435,20 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         case "needsAutomationPermission":
             updateStatusOnly(.needsAutomationPermission, clearTabs: wasPoll)
         case "ok":
+            if let singleWire = decoded.tab {
+                let singleTab = makeBrowserTab(from: singleWire)
+                let loc: TabLocation? = if let winId = singleWire.windowId, let tabIdx = singleWire.tabIndex {
+                    TabLocation(windowId: winId, tabIndex: tabIdx)
+                } else {
+                    nil
+                }
+                updateSingleTabFromCommand(singleTab, location: loc)
+                return
+            }
+            if let removedId = decoded.removedTabId {
+                removeSingleTabFromReset(removedId)
+                return
+            }
             guard let rawTabs = decoded.tabs else {
                 if wasPoll {
                     updateConnectedTabs([], locations: [:])
@@ -441,28 +462,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
                 guard seenTabIDs.insert(wire.tabId).inserted else {
                     continue
                 }
-                let captureState = TabCaptureState(rawValue: wire.captureState) ?? .idle
-                let browserTab = BrowserTab(
-                    clientId: Self.clientId,
-                    browserName: Self.browserName,
-                    tabId: wire.tabId,
-                    windowId: wire.windowId,
-                    title: wire.title,
-                    url: wire.url,
-                    favIconUrl: wire.favIconUrl,
-                    audible: wire.audible,
-                    gain: wire.gain,
-                    isMuted: wire.muted,
-                    captureState: captureState,
-                    errorMessage: wire.errorMessage,
-                    isPlaying: wire.isPlaying,
-                    hasMedia: wire.hasMedia,
-                    currentTime: wire.currentTime,
-                    duration: wire.duration,
-                    mediaTitle: wire.mediaTitle,
-                    mediaArtist: wire.mediaArtist,
-                    artworkUrl: wire.artworkUrl
-                )
+                let browserTab = makeBrowserTab(from: wire)
                 nextTabs.append(browserTab)
                 if let winId = wire.windowId, let tabIdx = wire.tabIndex {
                     nextLocations[wire.tabId] = TabLocation(windowId: winId, tabIndex: tabIdx)
@@ -472,6 +472,79 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         default:
             break
         }
+    }
+
+    private func makeBrowserTab(from wire: JXAWireTab) -> BrowserTab {
+        BrowserTab(
+            clientId: Self.clientId,
+            browserName: Self.browserName,
+            tabId: wire.tabId,
+            windowId: wire.windowId,
+            title: wire.title,
+            url: wire.url,
+            favIconUrl: wire.favIconUrl,
+            audible: wire.audible,
+            gain: wire.gain,
+            isMuted: wire.muted,
+            captureState: TabCaptureState(rawValue: wire.captureState) ?? .idle,
+            errorMessage: wire.errorMessage,
+            isPlaying: wire.isPlaying,
+            hasMedia: wire.hasMedia,
+            currentTime: wire.currentTime,
+            duration: wire.duration,
+            mediaTitle: wire.mediaTitle,
+            mediaArtist: wire.mediaArtist,
+            artworkUrl: wire.artworkUrl
+        )
+    }
+
+    private func updateSingleTabFromCommand(_ incoming: BrowserTab, location: TabLocation?) {
+        lock.lock()
+        var nextTabs = cachedTabs
+        var updated = incoming
+        if let pending = pendingVolumeByTab[incoming.tabId] {
+            updated.gain = pending.gain
+            if let muted = pending.muted {
+                updated.isMuted = muted
+            }
+        }
+        if let index = nextTabs.firstIndex(where: { $0.tabId == updated.tabId }) {
+            nextTabs[index] = updated
+        } else {
+            nextTabs.append(updated)
+            nextTabs.sort { ($0.windowId ?? 0, $0.tabId) < ($1.windowId ?? 0, $1.tabId) }
+        }
+        if let location {
+            locationByTabId[updated.tabId] = location
+        }
+        let nextStatus = SafariBridgeStatus.connected(tabCount: nextTabs.count)
+        let changed = cachedTabs != nextTabs
+        cachedTabs = nextTabs
+        currentStatus = nextStatus
+        lock.unlock()
+
+        if changed {
+            tabBroadcaster.sendIfChanged(nextTabs)
+        }
+        safariStatusBroadcaster.sendIfChanged(nextStatus)
+    }
+
+    private func removeSingleTabFromReset(_ tabId: Int) {
+        lock.lock()
+        let beforeCount = cachedTabs.count
+        cachedTabs.removeAll { $0.tabId == tabId }
+        locationByTabId.removeValue(forKey: tabId)
+        lastCommandTimeByTab.removeValue(forKey: tabId)
+        let nextStatus = SafariBridgeStatus.connected(tabCount: cachedTabs.count)
+        let snapshot = cachedTabs
+        let changed = snapshot.count != beforeCount
+        currentStatus = nextStatus
+        lock.unlock()
+
+        if changed {
+            tabBroadcaster.sendIfChanged(snapshot)
+        }
+        safariStatusBroadcaster.sendIfChanged(nextStatus)
     }
 
     private func updateStatusOnly(_ status: SafariBridgeStatus, clearTabs: Bool) {
@@ -592,9 +665,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             return SafariScriptResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
-        if let scriptData = script.data(using: .utf8) {
-            try? inPipe.fileHandleForWriting.write(contentsOf: scriptData)
-        }
+        try? inPipe.fileHandleForWriting.write(contentsOf: Self.jxaScriptData)
         try? inPipe.fileHandleForWriting.close()
 
         final class PipeCaptureBox: @unchecked Sendable {
@@ -648,14 +719,16 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             }
         }
 
-        let ioFinished = ioGroup.wait(timeout: .now() + 0.5) == .success
-        if ioFinished {
-            try? outPipe.fileHandleForReading.close()
-            try? errPipe.fileHandleForReading.close()
-        }
+        _ = ioGroup.wait(timeout: .now() + 0.5)
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
         let captured = captureBox.snapshot()
         let stdoutStr = String(data: captured.out, encoding: .utf8) ?? ""
         let stderrStr = timedOut ? "Safari script timed out" : (String(data: captured.err, encoding: .utf8) ?? "")
+
+        if !stderrStr.isEmpty {
+            Self.logger.debug("Safari osascript stderr (exit \(timedOut ? -1 : process.terminationStatus)): \(stderrStr, privacy: .public)")
+        }
 
         return SafariScriptResult(
             exitCode: timedOut ? -1 : process.terminationStatus,
@@ -693,9 +766,6 @@ function readPayload() {
 }
 
 function evalTabJS(Safari, tab, code) {
-  if (typeof Safari.doJavascript === "function") {
-    return Safari.doJavascript(code, { in: tab });
-  }
   return Safari.doJavaScript(code, { in: tab });
 }
 
@@ -715,6 +785,11 @@ function classifyError(err) {
 
 var PAGE_COMMAND_FN = function(cmd) {
   try {
+    if (cmd.action === "checkId") {
+      var stCheck = window.__mySoundState;
+      return (stCheck && stCheck.tabId === cmd.tabId) ? "MATCH" : "NO";
+    }
+
     var st = window.__mySoundState;
     if (!st) {
       st = {
@@ -730,22 +805,45 @@ var PAGE_COMMAND_FN = function(cmd) {
         hasOverride: false,
         ctx: null,
         gainNode: null,
+        clipCurve: null,
         sources: [],
         hooked: false
       };
       window.__mySoundState = st;
     }
 
-    function collectMedia(root, depth) {
+    function pruneDetachedSources() {
+      if (!st.sources || st.sources.length === 0) return;
+      var alive = [];
+      for (var i = 0; i < st.sources.length; i++) {
+        if (st.sources[i] && st.sources[i].isConnected) {
+          alive.push(st.sources[i]);
+        }
+      }
+      st.sources = alive;
+    }
+
+    function collectMedia() {
       var found = [];
-      var direct = root.querySelectorAll("video, audio");
+      var direct = document.querySelectorAll("video, audio");
       for (var i = 0; i < direct.length; i++) found.push(direct[i]);
-      if (depth >= 3) return found;
-      var all = root.querySelectorAll("*");
-      for (var j = 0; j < all.length; j++) {
-        if (all[j].shadowRoot) {
-          var sub = collectMedia(all[j].shadowRoot, depth + 1);
-          for (var k = 0; k < sub.length; k++) found.push(sub[k]);
+      if (found.length > 0) return found;
+
+      var queue = [{ root: document, depth: 0 }];
+      var scanned = 0;
+      while (queue.length > 0 && scanned < 800) {
+        var cur = queue.shift();
+        var matches = cur.root.querySelectorAll("video, audio");
+        for (var m = 0; m < matches.length; m++) found.push(matches[m]);
+        if (found.length > 0 || cur.depth >= 2) continue;
+        var tw = document.createTreeWalker(cur.root, 1);
+        var n = tw.nextNode();
+        while (n && scanned < 800) {
+          scanned++;
+          if (n.tagName && n.tagName.indexOf("-") !== -1 && n.shadowRoot) {
+            queue.push({ root: n.shadowRoot, depth: cur.depth + 1 });
+          }
+          n = tw.nextNode();
         }
       }
       return found;
@@ -769,14 +867,18 @@ var PAGE_COMMAND_FN = function(cmd) {
       return false;
     }
 
-    function score(el) {
+    function score(el, checkRect) {
       var s = 0;
       if (!el.paused && !el.ended) s += 1000;
       if (!el.muted && el.volume > 0.001) s += 200;
       if (el.readyState >= 2) s += 100;
       if (el.tagName === "VIDEO") {
-        var r = el.getBoundingClientRect();
-        if (r.width > 10 && r.height > 10) s += 50;
+        if (!el.hidden && el.videoWidth > 0 && el.videoHeight > 0) {
+          s += 50;
+        } else if (checkRect) {
+          var r = el.getBoundingClientRect();
+          if (r.width > 10 && r.height > 10) s += 50;
+        }
       }
       if (isFinite(el.duration) && el.duration > 0) s += 20;
       if (el.currentTime > 0) s += 10;
@@ -799,16 +901,18 @@ var PAGE_COMMAND_FN = function(cmd) {
       }
       var pool = controllable.length > 0 ? controllable : (includeSilent ? nonCall : []);
       if (pool.length === 0) return null;
+      if (pool.length === 1) return pool[0];
       var best = pool[0];
-      var bestS = score(best);
+      var bestS = score(best, true);
       for (var k = 1; k < pool.length; k++) {
-        var sc = score(pool[k]);
+        var sc = score(pool[k], true);
         if (sc > bestS) { best = pool[k]; bestS = sc; }
       }
       return best;
     }
 
     function makeSoftClipCurve() {
+      if (st.clipCurve) return st.clipCurve;
       var samples = 4096;
       var curve = new Float32Array(samples);
       var k = 0.85;
@@ -823,6 +927,7 @@ var PAGE_COMMAND_FN = function(cmd) {
           curve[i] = sign * (k + (1 - k) * Math.tanh(excess));
         }
       }
+      st.clipCurve = curve;
       return curve;
     }
 
@@ -867,7 +972,7 @@ var PAGE_COMMAND_FN = function(cmd) {
         if (!st.ctx || st.ctx.state === "running") return;
         st.ctx.resume().then(function() {
           if (st.ctx && st.ctx.state === "running" && st.gain > 1.005) {
-            applyGainToElements(collectMedia(document, 0));
+            applyGainToElements(collectMedia());
           }
         }).catch(function(){});
       };
@@ -880,6 +985,7 @@ var PAGE_COMMAND_FN = function(cmd) {
       try {
         var AC = window.AudioContext || window.webkitAudioContext;
         if (!AC) return false;
+        pruneDetachedSources();
 
         var hasCorsEligible = false;
         for (var c = 0; c < elements.length; c++) {
@@ -902,7 +1008,7 @@ var PAGE_COMMAND_FN = function(cmd) {
           st.gainNode.gain.setValueAtTime(1.0, st.ctx.currentTime);
           var shaper = st.ctx.createWaveShaper();
           shaper.curve = makeSoftClipCurve();
-          shaper.oversample = "2x";
+          shaper.oversample = "none";
           st.gainNode.connect(shaper);
           shaper.connect(st.ctx.destination);
         }
@@ -914,7 +1020,7 @@ var PAGE_COMMAND_FN = function(cmd) {
           if (st.ctx.resume) {
             st.ctx.resume().then(function() {
               if (st.ctx && st.ctx.state === "running" && (st.gain > 1.005 || st.boostActive)) {
-                applyGainToElements(collectMedia(document, 0));
+                applyGainToElements(collectMedia());
               }
             }).catch(function(){});
           }
@@ -989,63 +1095,13 @@ var PAGE_COMMAND_FN = function(cmd) {
       st.hooked = true;
       var reapply = function() {
         if (!st.hasOverride) return;
-        applyGainToElements(collectMedia(document, 0));
+        applyGainToElements(collectMedia());
       };
       document.addEventListener("play", reapply, true);
       document.addEventListener("loadedmetadata", reapply, true);
     }
 
-    var elements = collectMedia(document, 0);
-
-    if (cmd.action === "checkId") {
-      return st.tabId === cmd.tabId ? "MATCH" : "NO";
-    }
-
-    if (cmd.action === "setVolume" || cmd.action === "setMute" || cmd.action === "resetTab") {
-      if (cmd.action === "resetTab") {
-        st.gain = 1.0;
-        st.muted = false;
-        st.hasOverride = false;
-        st.pausedByUser = false;
-      } else {
-        if (typeof cmd.gain === "number" && isFinite(cmd.gain)) {
-          st.gain = Math.min(2.0, Math.max(0.0, cmd.gain));
-        }
-        if (typeof cmd.muted === "boolean") {
-          st.muted = cmd.muted;
-        }
-        st.hasOverride = Math.abs(st.gain - 1.0) > 0.0005 || st.muted;
-      }
-      attachHooksIfNeeded();
-      applyGainToElements(elements);
-      return "OK";
-    }
-
-    if (cmd.action === "togglePlayPause") {
-      var p = pickPrimary(elements, true);
-      if (!p) return "NO_MEDIA";
-      if (p.paused || p.ended) {
-        st.pausedByUser = false;
-        p.play().catch(function(){});
-      } else {
-        st.pausedByUser = true;
-        p.pause();
-      }
-      return "OK";
-    }
-
-    if (cmd.action === "seekBy") {
-      var pSeek = pickPrimary(elements, true);
-      if (!pSeek) return "NO_MEDIA";
-      var delta = Number(cmd.deltaSeconds) || 0;
-      var cur = isFinite(pSeek.currentTime) ? pSeek.currentTime : 0;
-      var next = Math.max(0, cur + delta);
-      if (isFinite(pSeek.duration) && pSeek.duration > 0) next = Math.min(pSeek.duration, next);
-      pSeek.currentTime = next;
-      return "OK";
-    }
-
-    if (cmd.action === "poll") {
+    function buildSnapshotJSON(elements, forceIncludeSilent) {
       if (elements.length === 0 && !st.hasOverride && !st.pausedByUser) {
         return "";
       }
@@ -1059,7 +1115,7 @@ var PAGE_COMMAND_FN = function(cmd) {
         }
       }
 
-      var primary = pickPrimary(elements, st.pausedByUser);
+      var primary = pickPrimary(elements, st.pausedByUser || forceIncludeSilent);
       var tracked = hasAnyActiveAudio || st.hasOverride || st.pausedByUser || (primary && !primary.paused && !primary.ended);
       if (!tracked) {
         return "";
@@ -1130,15 +1186,107 @@ var PAGE_COMMAND_FN = function(cmd) {
       });
     }
 
+    var elements = collectMedia();
+
+    if (cmd.action === "setVolume" || cmd.action === "setMute" || cmd.action === "resetTab") {
+      if (cmd.action === "resetTab") {
+        st.gain = 1.0;
+        st.muted = false;
+        st.hasOverride = false;
+        st.pausedByUser = false;
+      } else {
+        if (typeof cmd.gain === "number" && isFinite(cmd.gain)) {
+          st.gain = Math.min(2.0, Math.max(0.0, cmd.gain));
+        }
+        if (typeof cmd.muted === "boolean") {
+          st.muted = cmd.muted;
+        }
+        st.hasOverride = Math.abs(st.gain - 1.0) > 0.0005 || st.muted;
+      }
+      attachHooksIfNeeded();
+      applyGainToElements(elements);
+      return buildSnapshotJSON(elements, cmd.action !== "resetTab");
+    }
+
+    if (cmd.action === "togglePlayPause") {
+      var p = pickPrimary(elements, true);
+      if (!p) return "NO_MEDIA";
+      if (p.paused || p.ended) {
+        st.pausedByUser = false;
+        p.play().catch(function(){});
+      } else {
+        st.pausedByUser = true;
+        p.pause();
+      }
+      return buildSnapshotJSON(elements, true);
+    }
+
+    if (cmd.action === "seekBy") {
+      var pSeek = pickPrimary(elements, true);
+      if (!pSeek) return "NO_MEDIA";
+      var delta = Number(cmd.deltaSeconds) || 0;
+      var cur = isFinite(pSeek.currentTime) ? pSeek.currentTime : 0;
+      var next = Math.max(0, cur + delta);
+      if (isFinite(pSeek.duration) && pSeek.duration > 0) next = Math.min(pSeek.duration, next);
+      pSeek.currentTime = next;
+      return buildSnapshotJSON(elements, true);
+    }
+
+    if (cmd.action === "poll") {
+      return buildSnapshotJSON(elements, false);
+    }
+
     return "";
   } catch (e) {
     return "";
   }
 };
 
+var PAGE_BOOTSTRAP_SRC = "(" + PAGE_COMMAND_FN.toString() + ")";
+
 function invokePageCommand(Safari, tab, cmdObj) {
-  var code = "(" + PAGE_COMMAND_FN.toString() + ")(" + JSON.stringify(cmdObj) + ");";
-  return evalTabJS(Safari, tab, code);
+  var cmdLiteral = JSON.stringify(cmdObj);
+  var fastCode = "window.__mySoundV1 ? window.__mySoundV1(" + cmdLiteral + ") : '__MYSOUND_UNINSTALLED__';";
+  var res = evalTabJS(Safari, tab, fastCode);
+  if (res === "__MYSOUND_UNINSTALLED__") {
+    var installCode = "window.__mySoundV1 = " + PAGE_BOOTSTRAP_SRC + "; window.__mySoundV1(" + cmdLiteral + ");";
+    res = evalTabJS(Safari, tab, installCode);
+  }
+  return res;
+}
+
+function makeWireTab(winId, tabIndex, tabUrl, tab, raw) {
+  if (!raw || typeof raw !== "string") return null;
+  var parsed = null;
+  try { parsed = JSON.parse(raw); } catch (e) { return null; }
+  if (!parsed || typeof parsed.tabId !== "number") return null;
+
+  var tabTitle = tabUrl;
+  try {
+    var tName = String(tab.name() || "").trim();
+    if (tName) tabTitle = tName;
+  } catch (e) {}
+
+  return {
+    tabId: parsed.tabId,
+    windowId: winId,
+    tabIndex: tabIndex,
+    title: tabTitle,
+    url: tabUrl,
+    favIconUrl: parsed.favIconUrl || null,
+    audible: Boolean(parsed.audible),
+    gain: typeof parsed.gain === "number" ? parsed.gain : 1.0,
+    muted: Boolean(parsed.muted),
+    captureState: parsed.captureState || "idle",
+    errorMessage: parsed.errorMessage || null,
+    isPlaying: typeof parsed.isPlaying === "boolean" ? parsed.isPlaying : null,
+    hasMedia: typeof parsed.hasMedia === "boolean" ? parsed.hasMedia : null,
+    currentTime: typeof parsed.currentTime === "number" ? parsed.currentTime : null,
+    duration: typeof parsed.duration === "number" ? parsed.duration : null,
+    mediaTitle: parsed.mediaTitle || null,
+    mediaArtist: parsed.mediaArtist || null,
+    artworkUrl: parsed.artworkUrl || null
+  };
 }
 
 function run() {
@@ -1154,12 +1302,13 @@ function run() {
   } catch (e) {
     var mapped = classifyError(e);
     if (mapped) return JSON.stringify({ status: mapped, tabs: [] });
-    return JSON.stringify({ status: "inactive", tabs: [] });
+    return JSON.stringify({ status: "inactive", tabs: [], errorDetail: String(e && (e.message || e) || "") });
   }
 
   if (payload.action === "poll") {
     var outTabs = [];
     var sawJSPermissionError = false;
+    var firstUnexpectedError = null;
     for (var w = 0; w < windows.length; w++) {
       var win = windows[w];
       var winId = w + 1;
@@ -1182,52 +1331,27 @@ function run() {
           }
           if (errKind === "needsJavaScriptPermission") {
             sawJSPermissionError = true;
+          } else if (!firstUnexpectedError) {
+            firstUnexpectedError = String(err && (err.message || err) || "");
           }
           continue;
         }
-        if (!raw || typeof raw !== "string") continue;
-
-        var parsed = null;
-        try { parsed = JSON.parse(raw); } catch (e) { continue; }
-        if (!parsed || typeof parsed.tabId !== "number") continue;
-
-        var tabTitle = tabUrl;
-        try {
-          var tName = String(tab.name() || "").trim();
-          if (tName) tabTitle = tName;
-        } catch (e) {}
-
-        outTabs.push({
-          tabId: parsed.tabId,
-          windowId: winId,
-          tabIndex: t + 1,
-          title: tabTitle,
-          url: tabUrl,
-          favIconUrl: parsed.favIconUrl || null,
-          audible: Boolean(parsed.audible),
-          gain: typeof parsed.gain === "number" ? parsed.gain : 1.0,
-          muted: Boolean(parsed.muted),
-          captureState: parsed.captureState || "idle",
-          errorMessage: parsed.errorMessage || null,
-          isPlaying: typeof parsed.isPlaying === "boolean" ? parsed.isPlaying : null,
-          hasMedia: typeof parsed.hasMedia === "boolean" ? parsed.hasMedia : null,
-          currentTime: typeof parsed.currentTime === "number" ? parsed.currentTime : null,
-          duration: typeof parsed.duration === "number" ? parsed.duration : null,
-          mediaTitle: parsed.mediaTitle || null,
-          mediaArtist: parsed.mediaArtist || null,
-          artworkUrl: parsed.artworkUrl || null
-        });
+        var formatted = makeWireTab(winId, t + 1, tabUrl, tab, raw);
+        if (formatted) outTabs.push(formatted);
       }
     }
     if (outTabs.length === 0 && sawJSPermissionError) {
       return JSON.stringify({ status: "needsJavaScriptPermission", tabs: [] });
     }
-    return JSON.stringify({ status: "ok", tabs: outTabs });
+    return JSON.stringify({ status: "ok", tabs: outTabs, errorDetail: firstUnexpectedError });
   }
 
   // Targeted tab actions (setVolume, setMute, resetTab, togglePlayPause, seekBy, focusTab)
   var targetWin = null;
   var targetTab = null;
+  var targetWinId = 1;
+  var targetTabIndex = 1;
+  var targetUrl = "";
 
   if (typeof payload.windowId === "number" && typeof payload.tabIndex === "number") {
     for (var wi = 0; wi < windows.length; wi++) {
@@ -1243,6 +1367,9 @@ function run() {
             if (chk === "MATCH") {
               targetWin = candWin;
               targetTab = candTab;
+              targetWinId = cid;
+              targetTabIndex = payload.tabIndex;
+              try { targetUrl = String(candTab.url() || ""); } catch (e) {}
               break;
             }
           }
@@ -1255,6 +1382,8 @@ function run() {
     var sawScanJSError = false;
     for (var w2 = 0; w2 < windows.length && !targetTab; w2++) {
       var cWin = windows[w2];
+      var cWinId = w2 + 1;
+      try { cWinId = Number(cWin.id()) || (w2 + 1); } catch (e) {}
       var cTabs = [];
       try { cTabs = cWin.tabs(); } catch (e) { continue; }
       for (var t2 = 0; t2 < cTabs.length; t2++) {
@@ -1266,6 +1395,9 @@ function run() {
           if (invokePageCommand(Safari, cTab, { action: "checkId", tabId: payload.tabId }) === "MATCH") {
             targetWin = cWin;
             targetTab = cTab;
+            targetWinId = cWinId;
+            targetTabIndex = t2 + 1;
+            targetUrl = cUrl;
             break;
           }
         } catch (err2) {
@@ -1298,12 +1430,19 @@ function run() {
   }
 
   try {
-    invokePageCommand(Safari, targetTab, {
+    var actionRaw = invokePageCommand(Safari, targetTab, {
       action: payload.action,
       gain: payload.gain,
       muted: payload.muted,
       deltaSeconds: payload.deltaSeconds
     });
+    var updatedTab = makeWireTab(targetWinId, targetTabIndex, targetUrl, targetTab, actionRaw);
+    if (updatedTab) {
+      return JSON.stringify({ status: "ok", tab: updatedTab });
+    }
+    if (payload.action === "resetTab") {
+      return JSON.stringify({ status: "ok", removedTabId: payload.tabId });
+    }
   } catch (err3) {
     var errKind3 = classifyError(err3);
     if (errKind3) return JSON.stringify({ status: errKind3, tabs: [] });
