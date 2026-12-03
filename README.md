@@ -1,6 +1,6 @@
 # My-Sound
 
-Mezclador nativo de barra de menú para **macOS (14.2+)** que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps y **por pestaña de navegador Chromium** mediante una extensión Manifest V3 + Web Audio API.
+Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps y **por pestaña de navegador Chromium** mediante una extensión Manifest V3 + Web Audio API, además de controles rápidos **Play / Pause / ±10s** y salto directo a pestaña.
 
 ---
 
@@ -27,10 +27,10 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 | --- | --- | --- |
 | **CAtomicAudio** | `Sources/CAtomicAudio/` | DSP C11 estrictamente *real-time safe* (`_Atomic` lock-free, rampa lineal sin clics, mapeo *interleaved ↔ planar*, offset de entrada para dispositivos combo, soft-clipping `tanh` por encima de `0.85` en zona boost, telemetría de silencio). |
 | **MySoundCore** | `Sources/MySoundCore/` | Modelos `Sendable` (`AudioApp`, `BrowserTab`, `GainLimits`), codificación JSON del protocolo (`ClientMessage`, `ServerMessage`) y contratos `AudioControllerProtocol` / `BridgeServiceProtocol`. |
-| **AudioEngine** | `Sources/AudioEngine/` | `ProcessMonitor` (`kAudioHardwarePropertyProcessObjectList`, agrupación de helpers por proceso padre, reinicio tras `kAudioHardwarePropertyServiceRestarted`), `AppTapSession` (`CATapDescription` + Aggregate Device privado + validación Float32 PCM + teardown ordenado) y `CoreAudioController` (taps bajo demanda, debounce de 1.5 s al volver a 100%, detección de permiso denegado). |
-| **Bridge** | `Sources/Bridge/` | `WebSocketBridgeServer` en `127.0.0.1:48921` con defensa CSWSH (`Origin`), límites de conexiones/mensajes/pestañas, expiración de handshakes incompletos y `StreamBroadcaster` libre de deadlocks. |
-| **UI & MySoundApp** | `Sources/UI/`, `Sources/MySoundApp/` | `MenuBarExtra` (`LSUIElement = true`), `MixerViewModel` (`@Observable`), sliders `0%–200%` con detent en 100% y soporte de scroll de trackpad, `SafeFaviconImage` anti-SSRF y limpieza síncrona ante `applicationWillTerminate`, `SIGINT` y `SIGTERM`. |
-| **Extensión MV3** | `browser-extension/` | Service Worker (`background.ts`), documento Offscreen (`offscreen.ts` con `AudioContext` + `GainNode` + `WaveShaperNode` continuo) y popup de activación (`popup.html`). |
+| **AudioEngine** | `Sources/AudioEngine/` | `ProcessMonitor` (`kAudioHardwarePropertyProcessObjectList`, resolución del proceso responsable para helpers XPC WebKit vía `responsibility_get_pid_responsible_for_pid`, agrupación por app padre y reinicio tras `kAudioHardwarePropertyServiceRestarted`), `AppTapSession` (`CATapDescription` + Aggregate Device privado + validación Float32 PCM + teardown ordenado) y `CoreAudioController`. |
+| **Bridge** | `Sources/Bridge/` | `WebSocketBridgeServer` en `127.0.0.1:48921` con defensa CSWSH (`Origin`), límites de conexiones/mensajes/pestañas, expiración de handshakes incompletos, comandos multimedia (`togglePlayPause`, `seekBy`, `focusTab`) y `StreamBroadcaster` libre de deadlocks. |
+| **UI & MySoundApp** | `Sources/UI/`, `Sources/MySoundApp/` | **Isla Dinámica** flotante sobre el notch (`NotchIslandController`, `NotchIslandView`) visible en todos los Escritorios/Spaces + `MenuBarExtra` clásico, atajo global **`⌃⌥M`** vía Carbon (`GlobalHotKeyManager`, sin permisos de Accesibilidad), sliders `0%–200%` con detent en 100%, tira **Now Playing**, subtítulos limpios por dominio y `SafeFaviconImage` anti-SSRF con streaming acotado. |
+| **Extensión MV3** | `browser-extension/` | Service Worker (`background.ts`), content script multi-frame (`content.ts` para control `0%–100%` con 0 clics y telemetría multimedia), documento Offscreen (`offscreen.ts` con `AudioContext` + `GainNode` + `WaveShaperNode` y rasterización PNG de favicons) y popup de activación (`popup.html`). |
 
 ---
 
@@ -54,7 +54,10 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 open build/MySound.app
 ```
 
-Al abrir `build/MySound.app` (o volver a ejecutar `open build/MySound.app`), el panel del mezclador se abre automáticamente en pantalla. Si el ícono de la barra de menú queda oculto tras el *notch* de un MacBook o un gestor de barra de menú, abre un panel flotante en la esquina superior derecha.
+Al abrir `build/MySound.app`, la app se ubica discretamente en la barra de menú **y** ancla la **Isla Dinámica** alrededor del *notch* de tu MacBook (o como píldora superior centrada en pantallas sin notch), disponible en **todos tus Escritorios / Spaces** y apps en pantalla completa:
+- Cuando hay audio activo, muestra discretas «alas» a los lados del notch con barras animadas.
+- Pasa el cursor por encima, haz clic en el notch o pulsa **`⌃⌥M`** (`Control + Option + M`) para desplegarla.
+- Al interactuar con sliders o botones tras desplegar por hover, la isla queda fijada hasta que pulses `Esc`, **`⌃⌥M`**, el botón cerrar o hagas clic fuera.
 
 #### Mantener permisos TCC entre recompilaciones
 Por defecto `scripts/bundle-app.sh` firma con firma *ad-hoc* (`-`), cuyo CDHash cambia en cada compilación (macOS puede pedir permiso de captura de audio nuevamente al recompilar). Si tienes un certificado local autofirmado en tu Llavero (*Acceso a Llaveros* → Certificado autofirmado de firma de código) o de Apple Developer, pásalo en `CODESIGN_IDENTITY`:
@@ -76,21 +79,31 @@ pnpm --dir browser-extension install
 pnpm --dir browser-extension run build
 ```
 
-Luego cárgala en Chrome / Arc / Brave / Edge:
+Luego cárgala (o recárgala tras recompilar) en Chrome / Arc / Brave / Edge:
 1. Abre `chrome://extensions`.
 2. Activa **Modo de desarrollador** (esquina superior derecha).
-3. Haz clic en **Cargar descomprimida** (*Load unpacked*) y selecciona la carpeta `browser-extension/dist/`.
+3. Haz clic en **Cargar descomprimida** (*Load unpacked*) y selecciona `browser-extension/dist/` (si ya estaba cargada, pulsa el botón **Actualizar / Reload ↻** en la tarjeta de My-Sound).
 
 ---
 
 ## Uso y Controles
 
+- **Isla Dinámica en el Notch + Barra de Menú**:
+  - **Atajo global `⌃⌥M` (`Control + Option + M`)**: despliega o cierra la Isla Dinámica desde cualquier aplicación o escritorio virtual sin pedir permisos de Accesibilidad y sin chocar con atajos estándar de macOS ni tildes del teclado en español.
+  - **Tira «Now Playing» por pestaña**: pausa o reanuda (`Play/Pause`), retrocede o adelanta (`-10s` / `+10s`), visualiza progreso/carátula y haz clic en la tarjeta o icono de enlace para saltar directo a la ventana y pestaña del navegador (`focusTab`).
+- **Control en 0 clics vs Boost (>100%) en navegador**:
+  - **`0%` – `100%` (0 clics)**: atenúa y silencia al instante mediante el content script (`content.ts`) en pestañas e iframes (YouTube, Meet, etc.) sin tocar el ícono de la extensión.
+  - **`101%` – `200%` (Boost — 1 clic la primera vez)**: Chrome exige activar `tabCapture` una vez desde el ícono de My-Sound en la barra del navegador cuando subes por encima de `100%`.
+- **Subtítulos e íconos limpios (Safari, Meet y apps)**:
+  - Las pestañas muestran su dominio limpio (`youtube.com`, `meet.google.com`) e íconos rasterizados en PNG sin badges repetitivos.
+  - En **Safari**, los procesos auxiliares `com.apple.WebKit.*` resuelven su PID responsable real para mostrar el ícono y nombre de Safari sin afectar a apps independientes como Mail o Notas.
 - **Sliders (`0%` – `200%`)**:
   - `0%` – `100%` (azul): atenuación lineal con paso directo transparente en `100%` (y *detent* magnético entre `97%` y `103%`).
   - `101%` – `200%` (naranja): zona *boost* con soft-clipper `tanh` suave a partir de `0.85` para evitar saturación digital áspera.
   - **Doble clic** sobre el slider: restablece el canal a `100%`.
   - **Scroll de trackpad / rueda**: ajusta el volumen directamente sobre cualquier slider respetando la dirección de scroll natural de macOS.
-- **Atajos de teclado** (con el popover abierto):
+- **Atajos locales** (con la Isla o popover enfocados):
+  - `Esc`: cerrar la Isla Dinámica.
   - `⌘M`: silenciar / reactivar todos los canales.
   - `⌘R`: refrescar lista de aplicaciones y sincronizar pestañas.
   - `⌘0`: restablecer todas las apps y pestañas al `100%`.
@@ -103,8 +116,9 @@ Luego cárgala en Chrome / Arc / Brave / Edge:
 - **Callback RT estricto (`AppTapSession` + `CAtomicAudio`)**: el bloque `AudioDeviceCreateIOProcIDWithBlock` captura únicamente un `OpaquePointer` nativo; no realiza allocations, locks, logs ni llamadas Swift Concurrency (`Task`/`await`).
 - **Orden estricto de cierre**: `AudioDeviceStop` → `AudioDeviceDestroyIOProcID` → `AudioHardwareDestroyAggregateDevice` → `AudioHardwareDestroyProcessTap` → `mysound_gain_state_destroy` en una cola serial dedicada (`com.mysound.audio.lifecycle`).
 - **Protección contra Cross-Site WebSocket Hijacking (CSWSH)**: el servidor WebSocket escucha exclusivamente en `127.0.0.1:48921`, exige cabecera `Origin: chrome-extension://<id>`, requiere handshake `hello` (`version == 1`) antes de procesar pestañas y aplica límites de 256 KB por mensaje, 16 conexiones concurrentes, 200 pestañas por cliente y timeouts de handshake (10 s) / inactividad (65 s).
-- **Defensa SSRF en favicons (`SafeFaviconImage`)**: acepta únicamente `https://` públicos (validando direcciones con `inet_pton`, `inet_aton` y resolución DNS `getaddrinfo` previa) y `data:image/*` raster ≤ 64 KB; desactiva redirecciones HTTP (`willPerformHTTPRedirection` → `nil`), cookies y caché persistente.
+- **Defensa SSRF en favicons (`SafeFaviconImage` y `offscreen.ts`)**: `isPublicHttpsUrl` y `SafeFaviconValidator` aceptan únicamente `https://` públicos (validando direcciones/CIDRs IPv4 e IPv6 completas, rechazando hosts numéricos/hex/octal no canónicos y resolución DNS `getaddrinfo` privada) y `data:image/*` raster ≤ 64 KB; desactivan redirecciones HTTP (`redirect: "error"` en extensión y `willPerformHTTPRedirection` → `nil` en Swift), leen respuestas en streaming con límite de 256 KB y desactivan cookies/caché persistente.
 - **Aislamiento de mensajes MV3**: `background.ts` y `offscreen.ts` validan `sender.id === chrome.runtime.id` antes de procesar mensajes internos.
+- **Atajo global seguro sin Accesibilidad**: `GlobalHotKeyManager` usa `RegisterEventHotKey` de Carbon con `WeakCallbackBox` retenida/liberada en `@MainActor` para evitar permisos invasivos de Accesibilidad o punteros colgantes al desmontar la app.
 
 ---
 
@@ -145,10 +159,10 @@ macOS no muestra un error al crear el Process Tap si negaste el permiso de graba
   tccutil reset AudioCapture com.mysound.app
   ```
 
-### 2. Una pestaña muestra «Activar en extensión» (badge `!`)
-Por restricciones de seguridad de Manifest V3, Chrome exige un gesto explícito del usuario en la extensión antes de permitir `chrome.tabCapture.getMediaStreamId` sobre una pestaña que no ha interactuado con la extensión:
-- Haz clic en el ícono de **My-Sound** en la barra de herramientas del navegador y pulsa **«Activar control en esta pestaña»**.
-- (El botón **Mute** en la app de macOS funciona igualmente de forma inmediata usando el silencio nativo de Chrome incluso antes de activar `tabCapture`.)
+### 2. Una pestaña pide «Activar Boost >100%» al subir de 100%
+Entre **0% y 100%**, el control funciona al instante en **0 clics** gracias al content script en la página. Solo al cruzar por encima de **100%** (zona Boost), Manifest V3 exige un gesto explícito para habilitar `chrome.tabCapture.getMediaStreamId`:
+- Haz clic en el ícono de **My-Sound** en la barra de herramientas del navegador y pulsa **«Activar control en esta pestaña»** (el popup deshabilita el botón brevemente mientras carga el estado y muestra errores claros si la pestaña no es capturable, como `chrome://`).
+- El botón **Mute** y el rango `0%–100%` funcionan igualmente sin activar `tabCapture`.
 
 ### 3. Dispositivos Bluetooth / USB con micrófono integrado (AirPods, interfaces USB)
 En dispositivos combo, Core Audio expone los canales de entrada del micrófono al principio del `AudioBufferList` de entrada del Aggregate Device. `AppTapSession` consulta `kAudioDevicePropertyStreamConfiguration` en `kAudioDevicePropertyScopeInput` para calcular `tap_input_buffer_offset` y leer únicamente los buffers del Process Tap, validando además que el formato de entrada/salida sea PCM Float32 de 32 bits.
