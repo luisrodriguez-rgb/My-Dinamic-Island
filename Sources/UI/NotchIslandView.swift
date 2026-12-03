@@ -45,7 +45,7 @@ public struct NotchIslandView: View {
         hasActiveAudio ? notchSize.width + (collapsedWingWidth * 2) : notchSize.width
     }
 
-    public static func idealExpandedHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
+    private static func nonScrollExpandedHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
         let topClearance: CGFloat = hasPhysicalNotch ? max(10, notchHeight) : 10
         let headerHeight: CGFloat = 40
         let permissionBannerHeight: CGFloat = {
@@ -54,23 +54,28 @@ public struct NotchIslandView: View {
         }()
         let errorBannerHeight: CGFloat = viewModel.startupError == nil ? 0 : 44
         let mediaStripHeight: CGFloat = viewModel.primaryMediaTab == nil ? 0 : 88
-
-        let scrollHeight = idealScrollHeight(for: viewModel)
         let footerHeight: CGFloat = 42
         let dividers: CGFloat = 4 + (mediaStripHeight > 0 ? 1 : 0) + (permissionBannerHeight > 0 ? 1 : 0) + (errorBannerHeight > 0 ? 1 : 0)
-
-        let rawTotal = topClearance + headerHeight + permissionBannerHeight + errorBannerHeight + mediaStripHeight + scrollHeight + footerHeight + dividers
-        return min(540, max(250, rawTotal))
+        return topClearance + headerHeight + permissionBannerHeight + errorBannerHeight + mediaStripHeight + footerHeight + dividers
     }
 
-    public static func idealScrollHeight(for viewModel: MixerViewModel) -> CGFloat {
+    public static func idealExpandedHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
+        let nonScrollHeight = nonScrollExpandedHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
+        let scrollHeight = idealScrollHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
+        return min(540, max(250, nonScrollHeight + scrollHeight))
+    }
+
+    public static func idealScrollHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
+        let nonScrollHeight = nonScrollExpandedHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
+        let maxBudget = min(290, max(72, 540 - nonScrollHeight))
+
         let appsBlock: CGFloat = 18 + (viewModel.apps.isEmpty ? 54 : CGFloat(viewModel.apps.count) * 48)
         let tabsRowsHeight: CGFloat = viewModel.tabs.reduce(0) { partial, tab in
             partial + (tab.supportsPlaybackControls ? 86 : 48)
         }
         let tabsBlock: CGFloat = 18 + (viewModel.tabs.isEmpty ? 54 : tabsRowsHeight)
         let total = appsBlock + tabsBlock + 30
-        return min(290, max(124, total))
+        return min(maxBudget, max(72, total))
     }
 
     public var body: some View {
@@ -279,7 +284,14 @@ public struct NotchIslandView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
             }
-            .frame(height: Self.idealScrollHeight(for: viewModel))
+            .frame(
+                minHeight: 72,
+                maxHeight: Self.idealScrollHeight(
+                    for: viewModel,
+                    notchHeight: notchSize.height,
+                    hasPhysicalNotch: hasPhysicalNotch
+                )
+            )
 
             Divider().overlay(Color.white.opacity(0.08))
 
