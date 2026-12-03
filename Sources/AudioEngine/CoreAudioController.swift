@@ -246,7 +246,9 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             session.teardownSync()
         }
         activeSessions.removeAll()
+        permissionWarningApps.removeAll()
         tapErrors.removeAll()
+        reconcilePermissionStatusLocked(grantedFallback: false)
 
         if let output = try? CoreAudioHelpers.defaultOutputDeviceUID() {
             currentOutputDeviceID = output.deviceID

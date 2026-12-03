@@ -270,7 +270,7 @@ enum CoreAudioHelpers {
         var mutableAddress = address
         let rawBuffer = UnsafeMutableRawPointer.allocate(
             byteCount: Int(byteCount),
-            alignment: MemoryLayout<UInt32>.alignment
+            alignment: MemoryLayout<AudioBufferList>.alignment
         )
         defer { rawBuffer.deallocate() }
 
