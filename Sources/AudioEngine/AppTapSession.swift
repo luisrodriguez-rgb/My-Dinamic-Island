@@ -27,6 +27,7 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
         var isDestroyed: Bool = false
     }
 
+    private static let logger = Logger(subsystem: "com.mysound.app", category: "AppTapSession")
     private static let lifecycleQueueKey = DispatchSpecificKey<UInt8>()
     private static let lifecycleQueue: DispatchQueue = {
         let queue = DispatchQueue(label: "com.mysound.audio.lifecycle", qos: .userInitiated)
@@ -55,6 +56,7 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
         appID: String,
         appName: String,
         processObjectIDs: [AudioObjectID],
+        outputDeviceID: AudioDeviceID? = nil,
         outputDeviceUID: String? = nil,
         initialGain: Float,
         initialMuted: Bool,
@@ -82,7 +84,10 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
 
         do {
             try CoreAudioHelpers.syncOnQueue(Self.lifecycleQueue, key: Self.lifecycleQueueKey) {
-                try startTapPipelineLocked(outputDeviceUID: outputDeviceUID)
+                try startTapPipelineLocked(
+                    explicitOutputDeviceID: outputDeviceID,
+                    explicitOutputUID: outputDeviceUID
+                )
             }
         } catch {
             // Ensure partial CoreAudio objects and native state are fully released on setup failure.
@@ -128,7 +133,10 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
 
     // MARK: - Lifecycle Queue Operations
 
-    private func startTapPipelineLocked(outputDeviceUID explicitOutputUID: String?) throws {
+    private func startTapPipelineLocked(
+        explicitOutputDeviceID: AudioDeviceID?,
+        explicitOutputUID: String?
+    ) throws {
         // 1. Describe the stereo mixdown tap for the app's process objects.
         let tapDescription = CATapDescription(stereoMixdownOfProcesses: processObjectIDs)
         tapDescription.muteBehavior = .mutedWhenTapped
@@ -143,18 +151,37 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
         }
         self.tapID = createdTapID
 
-        // 3. Resolve default output device UID and construct the private aggregate device dictionary.
-        let resolvedOutputUID = try explicitOutputUID ?? CoreAudioHelpers.defaultOutputDeviceUID().uid
+        if let format = CoreAudioHelpers.tapFormat(for: createdTapID) {
+            let isFloatPCM = format.mFormatID == kAudioFormatLinearPCM
+                && (format.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+            if !isFloatPCM {
+                Self.logger.warning(
+                    "Unexpected tap stream format for \(self.appName, privacy: .public): formatID=\(format.mFormatID), flags=\(format.mFormatFlags)"
+                )
+            }
+        }
+
+        // 3. Resolve default output device ID/UID and construct the private aggregate device dictionary.
+        let resolvedOutput: (deviceID: AudioDeviceID, uid: String)
+        if let explicitOutputDeviceID, let explicitOutputUID {
+            resolvedOutput = (explicitOutputDeviceID, explicitOutputUID)
+        } else if let explicitOutputUID {
+            let fallbackDeviceID = (try? CoreAudioHelpers.defaultOutputDeviceID()) ?? CoreAudioHelpers.unknownObjectID
+            resolvedOutput = (fallbackDeviceID, explicitOutputUID)
+        } else {
+            resolvedOutput = try CoreAudioHelpers.defaultOutputDeviceUID()
+        }
+
         let aggregateDescription: [String: Any] = [
             kAudioAggregateDeviceNameKey: "MySound Aggregate - \(appName)",
             kAudioAggregateDeviceUIDKey: "com.mysound.aggregate.\(UUID().uuidString)",
-            kAudioAggregateDeviceMainSubDeviceKey: resolvedOutputUID,
-            kAudioAggregateDeviceClockDeviceKey: resolvedOutputUID,
+            kAudioAggregateDeviceMainSubDeviceKey: resolvedOutput.uid,
+            kAudioAggregateDeviceClockDeviceKey: resolvedOutput.uid,
             kAudioAggregateDeviceIsPrivateKey: true,
             kAudioAggregateDeviceIsStackedKey: false,
             kAudioAggregateDeviceTapAutoStartKey: true,
             kAudioAggregateDeviceSubDeviceListKey: [
-                [kAudioSubDeviceUIDKey: resolvedOutputUID]
+                [kAudioSubDeviceUIDKey: resolvedOutput.uid]
             ],
             kAudioAggregateDeviceTapListKey: [
                 [
@@ -174,6 +201,22 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
             throw CoreAudioError.aggregateDeviceCreationFailed(aggStatus)
         }
         self.aggregateDeviceID = createdAggregateID
+
+        // Skip any hardware input (microphone) buffers from combo devices so IOProc reads only the Process Tap.
+        let hardwareInputBuffers = resolvedOutput.deviceID != CoreAudioHelpers.unknownObjectID
+            ? CoreAudioHelpers.inputBufferCount(for: resolvedOutput.deviceID)
+            : 0
+        let aggregateInputBuffers = CoreAudioHelpers.inputBufferCount(for: createdAggregateID)
+        if aggregateInputBuffers > hardwareInputBuffers {
+            mysound_gain_state_set_input_buffer_offset(gainStatePtr, hardwareInputBuffers)
+        } else if hardwareInputBuffers > 0 {
+            Self.logger.warning(
+                "Aggregate input buffers (\(aggregateInputBuffers)) did not exceed hardware input buffers (\(hardwareInputBuffers)) for \(self.appName, privacy: .public)"
+            )
+            mysound_gain_state_set_input_buffer_offset(gainStatePtr, aggregateInputBuffers)
+        } else {
+            mysound_gain_state_set_input_buffer_offset(gainStatePtr, 0)
+        }
 
         // 5. Register the strictly real-time-safe IOProc block (captures ONLY the raw OpaquePointer).
         let statePtr = self.gainStatePtr

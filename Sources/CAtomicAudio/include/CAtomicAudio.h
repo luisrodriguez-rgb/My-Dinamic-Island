@@ -29,6 +29,18 @@ void mysound_gain_state_set_muted(MySoundAtomicGainState * _Nonnull state, bool 
 /// Reads mute state lock-free.
 bool mysound_gain_state_get_muted(const MySoundAtomicGainState * _Nonnull state);
 
+/// Sets the starting index in `in_data->mBuffers` where the Process Tap audio begins
+/// (skipping preceding hardware microphone input buffers on combo devices).
+void mysound_gain_state_set_input_buffer_offset(
+    MySoundAtomicGainState * _Nonnull state,
+    uint32_t offset
+);
+
+/// Reads the configured tap input buffer offset lock-free.
+uint32_t mysound_gain_state_get_input_buffer_offset(
+    const MySoundAtomicGainState * _Nonnull state
+);
+
 /// Resets callback & non-zero signal telemetry counters.
 void mysound_gain_state_reset_telemetry(MySoundAtomicGainState * _Nonnull state);
 
@@ -39,7 +51,7 @@ void mysound_gain_state_read_telemetry(
     uint64_t * _Nullable non_zero_buffers
 );
 
-/// Strictly real-time-safe buffer gain processor.
+/// Strictly real-time-safe buffer gain processor supporting interleaved and planar layouts.
 /// Zero allocations, zero locks, zero syscalls, zero Swift/ObjC calls.
 void mysound_process_audio_buffers(
     MySoundAtomicGainState * _Nonnull state,

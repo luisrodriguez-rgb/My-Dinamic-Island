@@ -1,11 +1,13 @@
 import CoreAudio
 import Foundation
 import MySoundCore
+import os
 
 /// Production macOS CoreAudio process-tap mixer implementing `AudioControllerProtocol`.
 ///
 /// Lazily spins up per-app `AppTapSession`s only when an app's gain differs from unity (`1.0`)
-/// or when muted, ensuring zero audio overhead for untouched apps.
+/// or when muted, and debounces teardown when returning to unity to avoid audible glitches
+/// while scrubbing across 100%.
 public final class CoreAudioController: AudioControllerProtocol, @unchecked Sendable {
     private struct DesiredState: Equatable {
         var gain: Float = GainLimits.unity
@@ -15,6 +17,9 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             isMuted || abs(gain - GainLimits.unity) > 0.001
         }
     }
+
+    private static let logger = Logger(subsystem: "com.mysound.app", category: "AudioEngine")
+    private static let teardownDebounceSeconds: TimeInterval = 1.5
 
     private let stateQueue = DispatchQueue(label: "com.mysound.audio.controller", qos: .userInitiated)
     private let stateQueueKey = DispatchSpecificKey<UInt8>()
@@ -26,11 +31,14 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
     private var isStarted = false
     private var processMonitor: ProcessMonitor?
     private var defaultOutputListener: AudioObjectPropertyListenerBlock?
+    private var serviceRestartedListener: AudioObjectPropertyListenerBlock?
     private var currentOutputDeviceID: AudioDeviceID?
     private var currentOutputDeviceUID: String?
     private var discoveredProcesses: [DiscoveredAudioProcess] = []
     private var desiredStates: [String: DesiredState] = [:]
     private var activeSessions: [String: any TapSessionManaging] = [:]
+    private var pendingTeardowns: [String: DispatchWorkItem] = [:]
+    private var tapErrors: [String: String] = [:]
     private var permissionWarningApps: Set<String> = []
     private var lastPermissionStatus: AudioPermissionStatus = .unknown
 
@@ -51,25 +59,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                 currentOutputDeviceUID = output.uid
             }
 
-            let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.handleDefaultOutputDeviceChangedLocked()
-            }
-            var address = CoreAudioHelpers.propertyAddress(
-                selector: kAudioHardwarePropertyDefaultOutputDevice
-            )
-            let status = AudioObjectAddPropertyListenerBlock(
-                CoreAudioHelpers.systemObjectID,
-                &address,
-                stateQueue,
-                listener
-            )
-            guard status == noErr else {
-                throw CoreAudioError.osStatus(
-                    status,
-                    operation: "AudioObjectAddPropertyListenerBlock(kAudioHardwarePropertyDefaultOutputDevice)"
-                )
-            }
-            defaultOutputListener = listener
+            try installSystemListenersLocked()
 
             let monitor = ProcessMonitor { [weak self] processes in
                 self?.enqueueProcessUpdate(processes)
@@ -77,7 +67,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             do {
                 try monitor.start()
             } catch {
-                removeDefaultOutputListenerLocked()
+                removeSystemListenersLocked()
                 throw error
             }
 
@@ -91,12 +81,14 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             processMonitor?.stop()
             processMonitor = nil
 
-            removeDefaultOutputListenerLocked()
+            removeSystemListenersLocked()
+            cancelAllPendingTeardownsLocked()
 
             for session in activeSessions.values {
                 session.teardownSync()
             }
             activeSessions.removeAll()
+            tapErrors.removeAll()
             permissionWarningApps.removeAll()
             currentOutputDeviceID = nil
             currentOutputDeviceUID = nil
@@ -150,11 +142,13 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         stateQueue.async { [weak self] in
             guard let self else { return }
             self.desiredStates.removeAll()
+            self.cancelAllPendingTeardownsLocked()
 
             for session in self.activeSessions.values {
                 session.teardownSync()
             }
             self.activeSessions.removeAll()
+            self.tapErrors.removeAll()
             self.permissionWarningApps.removeAll()
 
             if case .possiblyDenied = self.lastPermissionStatus {
@@ -173,6 +167,115 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         permissionBroadcaster.stream()
     }
 
+    // MARK: - Queue-Confined System Listeners
+
+    private func installSystemListenersLocked() throws {
+        let outputListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleDefaultOutputDeviceChangedLocked()
+        }
+        var outputAddress = CoreAudioHelpers.propertyAddress(
+            selector: kAudioHardwarePropertyDefaultOutputDevice
+        )
+        let outputStatus = AudioObjectAddPropertyListenerBlock(
+            CoreAudioHelpers.systemObjectID,
+            &outputAddress,
+            stateQueue,
+            outputListener
+        )
+        guard outputStatus == noErr else {
+            throw CoreAudioError.osStatus(
+                outputStatus,
+                operation: "AudioObjectAddPropertyListenerBlock(kAudioHardwarePropertyDefaultOutputDevice)"
+            )
+        }
+        defaultOutputListener = outputListener
+
+        let restartListener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.handleServiceRestartedLocked()
+        }
+        var restartAddress = CoreAudioHelpers.propertyAddress(
+            selector: kAudioHardwarePropertyServiceRestarted
+        )
+        let restartStatus = AudioObjectAddPropertyListenerBlock(
+            CoreAudioHelpers.systemObjectID,
+            &restartAddress,
+            stateQueue,
+            restartListener
+        )
+        if restartStatus == noErr {
+            serviceRestartedListener = restartListener
+        } else {
+            Self.logger.warning(
+                "Could not register kAudioHardwarePropertyServiceRestarted listener: \(restartStatus)"
+            )
+        }
+    }
+
+    private func removeSystemListenersLocked() {
+        if let listener = defaultOutputListener {
+            var address = CoreAudioHelpers.propertyAddress(
+                selector: kAudioHardwarePropertyDefaultOutputDevice
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                CoreAudioHelpers.systemObjectID,
+                &address,
+                stateQueue,
+                listener
+            )
+            defaultOutputListener = nil
+        }
+
+        if let listener = serviceRestartedListener {
+            var address = CoreAudioHelpers.propertyAddress(
+                selector: kAudioHardwarePropertyServiceRestarted
+            )
+            _ = AudioObjectRemovePropertyListenerBlock(
+                CoreAudioHelpers.systemObjectID,
+                &address,
+                stateQueue,
+                listener
+            )
+            serviceRestartedListener = nil
+        }
+    }
+
+    private func handleServiceRestartedLocked() {
+        guard isStarted else { return }
+        Self.logger.warning("CoreAudio HAL service restarted; re-establishing monitor and active taps.")
+
+        cancelAllPendingTeardownsLocked()
+        for session in activeSessions.values {
+            session.teardownSync()
+        }
+        activeSessions.removeAll()
+        tapErrors.removeAll()
+
+        if let output = try? CoreAudioHelpers.defaultOutputDeviceUID() {
+            currentOutputDeviceID = output.deviceID
+            currentOutputDeviceUID = output.uid
+        } else {
+            currentOutputDeviceID = nil
+            currentOutputDeviceUID = nil
+        }
+
+        removeSystemListenersLocked()
+        try? installSystemListenersLocked()
+
+        processMonitor?.stop()
+        let monitor = ProcessMonitor { [weak self] processes in
+            self?.enqueueProcessUpdate(processes)
+        }
+        do {
+            try monitor.start()
+            processMonitor = monitor
+        } catch {
+            Self.logger.error("Failed to restart ProcessMonitor after HAL reset: \(error.localizedDescription, privacy: .public)")
+            processMonitor = nil
+        }
+
+        emitAppsLocked(force: true)
+    }
+
     // MARK: - Queue-Confined Reconciliation
 
     private func enqueueProcessUpdate(_ processes: [DiscoveredAudioProcess]) {
@@ -188,10 +291,17 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         let activeIDs = Set(processes.map(\.id))
         let terminatedIDs = activeSessions.keys.filter { !activeIDs.contains($0) }
         for terminatedID in terminatedIDs {
+            cancelPendingTeardownLocked(forAppID: terminatedID)
             if let session = activeSessions.removeValue(forKey: terminatedID) {
                 session.teardownSync()
             }
             permissionWarningApps.remove(terminatedID)
+            tapErrors.removeValue(forKey: terminatedID)
+        }
+
+        let staleErrorIDs = tapErrors.keys.filter { !activeIDs.contains($0) }
+        for staleID in staleErrorIDs {
+            tapErrors.removeValue(forKey: staleID)
         }
 
         reconcileAllSessionsLocked()
@@ -210,10 +320,12 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         currentOutputDeviceID = latestOutput?.deviceID
         currentOutputDeviceUID = latestOutput?.uid
 
+        cancelAllPendingTeardownsLocked()
         for session in activeSessions.values {
             session.teardownSync()
         }
         activeSessions.removeAll()
+        tapErrors.removeAll()
 
         reconcileAllSessionsLocked()
         emitAppsLocked(force: true)
@@ -228,19 +340,37 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
     private func reconcileSessionLocked(for process: DiscoveredAudioProcess) {
         let desired = desiredStates[process.id] ?? DesiredState()
 
-        guard isStarted, desired.requiresTap else {
+        guard isStarted else {
+            cancelPendingTeardownLocked(forAppID: process.id)
             if let existing = activeSessions.removeValue(forKey: process.id) {
                 existing.teardownSync()
             }
             permissionWarningApps.remove(process.id)
+            tapErrors.removeValue(forKey: process.id)
             return
         }
+
+        if !desired.requiresTap {
+            tapErrors.removeValue(forKey: process.id)
+            permissionWarningApps.remove(process.id)
+            if let existing = activeSessions[process.id] {
+                // Immediately pass unity audio lock-free and debounce teardown to avoid glitches while scrubbing across 100%.
+                existing.setGain(GainLimits.unity)
+                existing.setMuted(false)
+                existing.updateRunningOutput(process.isRunningOutput)
+                scheduleDebouncedTeardownLocked(forAppID: process.id)
+            }
+            return
+        }
+
+        cancelPendingTeardownLocked(forAppID: process.id)
 
         if let existing = activeSessions[process.id] {
             if existing.processObjectIDs == process.processObjectIDs {
                 existing.setGain(desired.gain)
                 existing.setMuted(desired.isMuted)
                 existing.updateRunningOutput(process.isRunningOutput)
+                tapErrors.removeValue(forKey: process.id)
                 return
             }
             // Process object list changed (e.g. browser helper spawned); rebuild tap cleanly.
@@ -255,6 +385,9 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         }
 
         guard let outputUID = currentOutputDeviceUID else {
+            let message = CoreAudioError.missingDefaultOutputDevice.localizedDescription
+            tapErrors[process.id] = message
+            Self.logger.error("Tap unavailable for \(process.name, privacy: .public): \(message, privacy: .public)")
             return
         }
 
@@ -264,6 +397,7 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                     appID: process.id,
                     appName: process.name,
                     processObjectIDs: process.processObjectIDs,
+                    outputDeviceID: currentOutputDeviceID,
                     outputDeviceUID: outputUID,
                     initialGain: desired.gain,
                     initialMuted: desired.isMuted,
@@ -273,10 +407,45 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                     }
                 )
                 activeSessions[process.id] = session
+                tapErrors.removeValue(forKey: process.id)
             } catch {
-                // Keep controller resilient if HAL refuses a tap (e.g. transient exit or denied TCC).
+                let message = error.localizedDescription
+                tapErrors[process.id] = message
+                Self.logger.error(
+                    "Failed to activate Process Tap for \(process.name, privacy: .public): \(message, privacy: .public)"
+                )
+            }
+        } else {
+            tapErrors[process.id] = CoreAudioError.unsupportedOSVersion.localizedDescription
+        }
+    }
+
+    private func scheduleDebouncedTeardownLocked(forAppID appID: String) {
+        guard pendingTeardowns[appID] == nil else { return }
+        let workItem = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingTeardowns.removeValue(forKey: appID)
+            let desired = self.desiredStates[appID] ?? DesiredState()
+            guard !desired.requiresTap else { return }
+            if let session = self.activeSessions.removeValue(forKey: appID) {
+                session.teardownSync()
+                self.permissionWarningApps.remove(appID)
+                self.emitAppsLocked(force: false)
             }
         }
+        pendingTeardowns[appID] = workItem
+        stateQueue.asyncAfter(deadline: .now() + Self.teardownDebounceSeconds, execute: workItem)
+    }
+
+    private func cancelPendingTeardownLocked(forAppID appID: String) {
+        pendingTeardowns.removeValue(forKey: appID)?.cancel()
+    }
+
+    private func cancelAllPendingTeardownsLocked() {
+        for item in pendingTeardowns.values {
+            item.cancel()
+        }
+        pendingTeardowns.removeAll()
     }
 
     private func enqueuePermissionUpdate(
@@ -310,8 +479,13 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
     }
 
     private func emitAppsLocked(force: Bool) {
-        let apps = discoveredProcesses.map { process in
+        let apps: [AudioApp] = discoveredProcesses.compactMap { process in
             let desired = desiredStates[process.id] ?? DesiredState()
+            let hasActiveSession = activeSessions[process.id] != nil
+            let hasError = tapErrors[process.id] != nil
+            guard process.isRunningOutput || hasActiveSession || desired.requiresTap || hasError else {
+                return nil
+            }
             return AudioApp(
                 id: process.id,
                 pid: process.pid,
@@ -321,27 +495,14 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                 isRunningOutput: process.isRunningOutput,
                 gain: desired.gain,
                 isMuted: desired.isMuted,
-                isTapActive: activeSessions[process.id] != nil,
-                permissionWarning: permissionWarningApps.contains(process.id)
+                isTapActive: hasActiveSession,
+                permissionWarning: permissionWarningApps.contains(process.id),
+                tapError: tapErrors[process.id]
             )
         }
 
         if force || apps != appBroadcaster.currentValue {
             appBroadcaster.send(apps)
         }
-    }
-
-    private func removeDefaultOutputListenerLocked() {
-        guard let listener = defaultOutputListener else { return }
-        var address = CoreAudioHelpers.propertyAddress(
-            selector: kAudioHardwarePropertyDefaultOutputDevice
-        )
-        _ = AudioObjectRemovePropertyListenerBlock(
-            CoreAudioHelpers.systemObjectID,
-            &address,
-            stateQueue,
-            listener
-        )
-        defaultOutputListener = nil
     }
 }

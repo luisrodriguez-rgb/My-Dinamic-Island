@@ -111,15 +111,161 @@ struct AudioEngineTests {
             #expect(abs(sample - 1.0) < 0.0001)
         }
 
-        // 3. Boost (2.0x) hard clamps output samples into [-1.0, 1.0]
+        // 3. Boost (2.0x) stays transparent up to knee (0.85) and soft-clips peaks into (-1.0, 1.0]
         let boostState = try #require(mysound_gain_state_create(2.0))
         defer { mysound_gain_state_destroy(boostState) }
 
         let boostOut = processSingleBuffer(state: boostState, input: [0.3, -0.3, 0.8, -0.8])
         #expect(abs(boostOut[0] - 0.6) < 0.0001)
         #expect(abs(boostOut[1] + 0.6) < 0.0001)
-        #expect(boostOut[2] == 1.0)
-        #expect(boostOut[3] == -1.0)
+        #expect(boostOut[2] > 0.98 && boostOut[2] <= 1.0)
+        #expect(boostOut[3] < -0.98 && boostOut[3] >= -1.0)
+    }
+
+    @Test("Input buffer offset skips hardware mic buffers and maps interleaved/planar layouts")
+    func inputBufferOffsetAndChannelLayouts() throws {
+        // 1. Combo device: buffer 0 = mic noise (ignored), buffer 1 = interleaved stereo tap audio
+        let comboState = try #require(mysound_gain_state_create(0.5))
+        defer { mysound_gain_state_destroy(comboState) }
+        mysound_gain_state_set_input_buffer_offset(comboState, 1)
+        #expect(mysound_gain_state_get_input_buffer_offset(comboState) == 1)
+
+        var micSamples: [Float] = [0.99, -0.99, 0.99, -0.99]
+        var tapSamples: [Float] = [0.4, -0.6, 0.8, -0.2] // 2 frames interleaved L/R
+        var outLeft: [Float] = [0.0, 0.0]
+        var outRight: [Float] = [0.0, 0.0]
+        var outExtra: [Float] = [0.77, 0.88] // Must be zeroed
+
+        let inList = AudioBufferList.allocate(maximumBuffers: 2)
+        let outList = AudioBufferList.allocate(maximumBuffers: 3)
+        defer {
+            free(inList.unsafeMutablePointer)
+            free(outList.unsafeMutablePointer)
+        }
+
+        micSamples.withUnsafeMutableBytes { micRaw in
+            tapSamples.withUnsafeMutableBytes { tapRaw in
+                outLeft.withUnsafeMutableBytes { leftRaw in
+                    outRight.withUnsafeMutableBytes { rightRaw in
+                        outExtra.withUnsafeMutableBytes { extraRaw in
+                            inList[0] = AudioBuffer(
+                                mNumberChannels: 1,
+                                mDataByteSize: UInt32(micRaw.count),
+                                mData: micRaw.baseAddress
+                            )
+                            inList[1] = AudioBuffer(
+                                mNumberChannels: 2,
+                                mDataByteSize: UInt32(tapRaw.count),
+                                mData: tapRaw.baseAddress
+                            )
+                            outList[0] = AudioBuffer(
+                                mNumberChannels: 1,
+                                mDataByteSize: UInt32(leftRaw.count),
+                                mData: leftRaw.baseAddress
+                            )
+                            outList[1] = AudioBuffer(
+                                mNumberChannels: 1,
+                                mDataByteSize: UInt32(rightRaw.count),
+                                mData: rightRaw.baseAddress
+                            )
+                            outList[2] = AudioBuffer(
+                                mNumberChannels: 1,
+                                mDataByteSize: UInt32(extraRaw.count),
+                                mData: extraRaw.baseAddress
+                            )
+                            mysound_process_audio_buffers(
+                                comboState,
+                                inList.unsafePointer,
+                                outList.unsafeMutablePointer
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interleaved -> Planar conversion scaled by 0.5
+        #expect(abs(outLeft[0] - 0.2) < 0.0001)
+        #expect(abs(outRight[0] + 0.3) < 0.0001)
+        #expect(abs(outLeft[1] - 0.4) < 0.0001)
+        #expect(abs(outRight[1] + 0.1) < 0.0001)
+        #expect(outExtra == [0.0, 0.0])
+
+        // 2. Planar -> Interleaved conversion
+        let planarInState = try #require(mysound_gain_state_create(1.0))
+        defer { mysound_gain_state_destroy(planarInState) }
+        var inPlanarL: [Float] = [0.25, -0.5]
+        var inPlanarR: [Float] = [-0.25, 0.75]
+        var outInterleaved = [Float](repeating: 0, count: 4)
+
+        let pInList = AudioBufferList.allocate(maximumBuffers: 2)
+        let iOutList = AudioBufferList.allocate(maximumBuffers: 1)
+        defer {
+            free(pInList.unsafeMutablePointer)
+            free(iOutList.unsafeMutablePointer)
+        }
+
+        inPlanarL.withUnsafeMutableBytes { lRaw in
+            inPlanarR.withUnsafeMutableBytes { rRaw in
+                outInterleaved.withUnsafeMutableBytes { outRaw in
+                    pInList[0] = AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(lRaw.count),
+                        mData: lRaw.baseAddress
+                    )
+                    pInList[1] = AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(rRaw.count),
+                        mData: rRaw.baseAddress
+                    )
+                    iOutList[0] = AudioBuffer(
+                        mNumberChannels: 2,
+                        mDataByteSize: UInt32(outRaw.count),
+                        mData: outRaw.baseAddress
+                    )
+                    mysound_process_audio_buffers(
+                        planarInState,
+                        pInList.unsafePointer,
+                        iOutList.unsafeMutablePointer
+                    )
+                }
+            }
+        }
+
+        #expect(abs(outInterleaved[0] - 0.25) < 0.0001)
+        #expect(abs(outInterleaved[1] + 0.25) < 0.0001)
+        #expect(abs(outInterleaved[2] + 0.5) < 0.0001)
+        #expect(abs(outInterleaved[3] - 0.75) < 0.0001)
+
+        // 3. Offset beyond available input buffers zeroes output safely
+        mysound_gain_state_set_input_buffer_offset(planarInState, 99)
+        inPlanarL.withUnsafeMutableBytes { lRaw in
+            inPlanarR.withUnsafeMutableBytes { rRaw in
+                outInterleaved.withUnsafeMutableBytes { outRaw in
+                    pInList[0] = AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(lRaw.count),
+                        mData: lRaw.baseAddress
+                    )
+                    pInList[1] = AudioBuffer(
+                        mNumberChannels: 1,
+                        mDataByteSize: UInt32(rRaw.count),
+                        mData: rRaw.baseAddress
+                    )
+                    iOutList[0] = AudioBuffer(
+                        mNumberChannels: 2,
+                        mDataByteSize: UInt32(outRaw.count),
+                        mData: outRaw.baseAddress
+                    )
+                    mysound_process_audio_buffers(
+                        planarInState,
+                        pInList.unsafePointer,
+                        iOutList.unsafeMutablePointer
+                    )
+                }
+            }
+        }
+        #expect(outInterleaved == [0.0, 0.0, 0.0, 0.0])
     }
 
     @Test("Mute zeroes output buffers and unmute restores gain scaling")

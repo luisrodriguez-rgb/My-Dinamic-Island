@@ -228,6 +228,55 @@ enum CoreAudioHelpers {
         return (deviceID, uid)
     }
 
+    /// Returns the total number of audio buffers on the input scope of `deviceID`.
+    /// On combo output+mic devices this is non-zero; output-only devices return `0`.
+    static func inputBufferCount(for deviceID: AudioDeviceID) -> UInt32 {
+        let address = propertyAddress(
+            selector: kAudioDevicePropertyStreamConfiguration,
+            scope: kAudioDevicePropertyScopeInput
+        )
+        guard hasProperty(deviceID, address: address),
+              let byteCount = try? getPropertyDataSize(deviceID, address: address),
+              Int(byteCount) >= MemoryLayout<UInt32>.size else {
+            return 0
+        }
+
+        var size = byteCount
+        var mutableAddress = address
+        let rawBuffer = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(byteCount),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawBuffer.deallocate() }
+
+        let status = AudioObjectGetPropertyData(
+            deviceID,
+            &mutableAddress,
+            0,
+            nil,
+            &size,
+            rawBuffer
+        )
+        guard status == noErr else {
+            return 0
+        }
+        return rawBuffer.assumingMemoryBound(to: AudioBufferList.self).pointee.mNumberBuffers
+    }
+
+    /// Reads the `AudioStreamBasicDescription` produced by a Process Tap object.
+    @available(macOS 14.2, *)
+    static func tapFormat(for tapID: AudioObjectID) -> AudioStreamBasicDescription? {
+        let address = propertyAddress(selector: kAudioTapPropertyFormat)
+        guard hasProperty(tapID, address: address) else {
+            return nil
+        }
+        return try? getPropertyData(
+            tapID,
+            address: address,
+            as: AudioStreamBasicDescription.self
+        )
+    }
+
     static func processObjectList() throws -> [AudioObjectID] {
         try getPropertyDataArray(
             systemObjectID,
