@@ -49,6 +49,10 @@ function bumpTabGeneration(tabId: number): number {
 }
 
 async function setChromeTabMutedSuppressed(tabId: number, muted: boolean): Promise<void> {
+  const current = await chrome.tabs.get(tabId).catch(() => null);
+  if (!current || current.mutedInfo?.muted === muted) {
+    return;
+  }
   const count = (suppressNativeMuteCounts.get(tabId) ?? 0) + 1;
   suppressNativeMuteCounts.set(tabId, count);
   setTimeout(() => {
