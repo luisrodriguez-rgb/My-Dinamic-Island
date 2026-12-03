@@ -56,6 +56,7 @@ function renderTabCaptureState(state: TabCaptureState): void {
 }
 
 function activateTab(tabId: number): void {
+  autoActivationAttempted = true;
   activateBtnEl.disabled = true;
   void chrome.runtime
     .sendMessage({
@@ -71,7 +72,12 @@ function activateTab(tabId: number): void {
       }
     })
     .catch(() => {
-      void refreshStatus();
+      activateBtnEl.disabled = true;
+void refreshStatus().catch(() => {
+  setPill(tabStatePillEl, "Error", "err");
+  tabTitleEl.textContent = "No se pudo consultar el estado";
+  tabMetricsEl.textContent = "Recarga la extensión e intenta nuevamente.";
+});
     });
 }
 
@@ -155,4 +161,9 @@ activateBtnEl.addEventListener("click", () => {
   activateTab(activeTabId);
 });
 
-void refreshStatus();
+activateBtnEl.disabled = true;
+void refreshStatus().catch(() => {
+  setPill(tabStatePillEl, "Error", "err");
+  tabTitleEl.textContent = "No se pudo consultar el estado";
+  tabMetricsEl.textContent = "Recarga la extensión e intenta nuevamente.";
+});
