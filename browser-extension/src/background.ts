@@ -33,6 +33,8 @@ const NEEDS_ACTIVATION_MESSAGE =
 
 const tabRecords = new Map<number, TabAudioRecord>();
 const tabOperationQueues = new Map<number, Promise<void>>();
+const pendingVolumeByTab = new Map<number, number>();
+const activeVolumeFlushers = new Set<number>();
 
 let clientId = "";
 let browserName = "Chrome";
@@ -222,6 +224,8 @@ function scheduleTabsUpdate(): void {
 
 async function captureAndApplyGain(tabId: number, record: TabAudioRecord): Promise<void> {
   await ensureOffscreenDocument();
+  // Ensure native Chrome tab mute does not doubly mute an active GainNode pipeline.
+  await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
   const streamId = await getTabMediaStreamId(tabId);
   const effectiveGain = computeEffectiveGain(record.gain, record.muted);
   const response = await sendToOffscreen({
@@ -257,7 +261,7 @@ async function applyCaptureFailure(
   }
 }
 
-async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
+async function applySingleVolumeUpdate(tabId: number, rawGain: number): Promise<void> {
   await enqueueTabOperation(tabId, async () => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) {
@@ -268,6 +272,13 @@ async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
 
     const record = getOrCreateRecord(tabId, tab.mutedInfo?.muted === true);
     record.gain = clampGain(rawGain);
+
+    // Avoid spamming chrome.tabCapture.getMediaStreamId while waiting for popup activation.
+    if (record.captureState === "needsActivation") {
+      await persistTabRecords();
+      sendTabState(tabId, record);
+      return;
+    }
 
     if (record.captureState === "active") {
       const response = await sendToOffscreen({
@@ -308,6 +319,24 @@ async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
   });
 }
 
+async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
+  pendingVolumeByTab.set(tabId, clampGain(rawGain));
+  if (activeVolumeFlushers.has(tabId)) {
+    return;
+  }
+
+  activeVolumeFlushers.add(tabId);
+  try {
+    while (pendingVolumeByTab.has(tabId)) {
+      const nextGain = pendingVolumeByTab.get(tabId)!;
+      pendingVolumeByTab.delete(tabId);
+      await applySingleVolumeUpdate(tabId, nextGain);
+    }
+  } finally {
+    activeVolumeFlushers.delete(tabId);
+  }
+}
+
 async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
   await enqueueTabOperation(tabId, async () => {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -320,8 +349,6 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
     const record = getOrCreateRecord(tabId, tab.mutedInfo?.muted === true);
     record.muted = muted;
 
-    await chrome.tabs.update(tabId, { muted }).catch(() => {});
-
     if (record.captureState === "active") {
       const response = await sendToOffscreen({
         target: "offscreen",
@@ -331,13 +358,11 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
       });
       if (!response.ok) {
         record.captureState = "idle";
+        await chrome.tabs.update(tabId, { muted }).catch(() => {});
       }
-    } else if (!muted && Math.abs(record.gain - GAIN_UNITY) > 0.0005) {
-      try {
-        await captureAndApplyGain(tabId, record);
-      } catch (error) {
-        await applyCaptureFailure(tabId, record, error);
-      }
+    } else {
+      // Native Chrome tab mute works immediately even when tabCapture has not been activated yet.
+      await chrome.tabs.update(tabId, { muted }).catch(() => {});
     }
 
     await persistTabRecords();
@@ -754,8 +779,8 @@ chrome.tabs.onActivated.addListener(() => {
   scheduleTabsUpdate();
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!isBackgroundRequest(message)) {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || !isBackgroundRequest(message)) {
     return false;
   }
 

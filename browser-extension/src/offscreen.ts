@@ -80,6 +80,8 @@ async function captureAndSetGain(tabId: number, streamId: string, gain: number):
   const context = new AudioContext({ latencyHint: "interactive" });
   const source = context.createMediaStreamSource(stream);
   const gainNode = context.createGain();
+  // Set initial gain synchronously before connecting destination so muted/attenuated tabs never burst at 100%.
+  gainNode.gain.setValueAtTime(gain, context.currentTime);
 
   source.connect(gainNode);
   gainNode.connect(context.destination);
@@ -108,7 +110,9 @@ async function captureAndSetGain(tabId: number, streamId: string, gain: number):
     );
   }
 
-  await applyGainToPipeline(pipeline, gain);
+  if (pipeline.context.state === "suspended") {
+    await pipeline.context.resume();
+  }
 }
 
 async function handleOffscreenRequest(request: OffscreenRequest): Promise<OffscreenResponse> {
@@ -138,8 +142,8 @@ async function handleOffscreenRequest(request: OffscreenRequest): Promise<Offscr
   }
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!isOffscreenRequest(message)) {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
+  if (sender.id !== chrome.runtime.id || !isOffscreenRequest(message)) {
     return false;
   }
 

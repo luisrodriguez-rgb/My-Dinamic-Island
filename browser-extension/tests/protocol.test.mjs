@@ -266,6 +266,16 @@ test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG 
   assert.ok(popupHtml.includes("Activar control en esta pestaña"));
   assert.ok(popupHtml.includes("ws://127.0.0.1:48921"));
 
+  const bgJs = readFileSync(path.join(distDir, "background.js"), "utf8");
+  assert.ok(bgJs.includes("chrome.runtime.id"), "background.js must validate sender.id");
+
+  const offscreenJs = readFileSync(path.join(distDir, "offscreen.js"), "utf8");
+  assert.ok(offscreenJs.includes("chrome.runtime.id"), "offscreen.js must validate sender.id");
+  assert.ok(
+    offscreenJs.includes("setValueAtTime"),
+    "offscreen.js must set initial GainNode value synchronously before connecting destination"
+  );
+
   for (const size of [16, 32, 48, 128]) {
     const png = readFileSync(path.join(distDir, "icons", `icon${size}.png`));
     assert.deepEqual(
