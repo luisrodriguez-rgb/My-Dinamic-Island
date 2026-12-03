@@ -85,7 +85,7 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
         }
         websocketBridge.stop()
         safariBridge.stop()
-        tabBroadcaster.send([])
+        tabBroadcaster.sendIfChanged([])
     }
 
     public func setTabVolume(clientId: String, tabId: Int, gain: Float) {
@@ -142,7 +142,7 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
         websocketTabs = tabs
         let merged = Self.mergeAndSort(websocketTabs: websocketTabs, safariTabs: safariTabs)
         lock.unlock()
-        tabBroadcaster.send(merged)
+        tabBroadcaster.sendIfChanged(merged)
     }
 
     private func updateSafariTabs(_ tabs: [BrowserTab]) {
@@ -154,7 +154,7 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
         safariTabs = tabs
         let merged = Self.mergeAndSort(websocketTabs: websocketTabs, safariTabs: safariTabs)
         lock.unlock()
-        tabBroadcaster.send(merged)
+        tabBroadcaster.sendIfChanged(merged)
     }
 
     private static func mergeAndSort(websocketTabs: [BrowserTab], safariTabs: [BrowserTab]) -> [BrowserTab] {

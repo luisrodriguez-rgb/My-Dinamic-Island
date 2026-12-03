@@ -32,6 +32,9 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     private let requestedPort: UInt16
     private let allowedOriginSchemes: Set<String>
     private let queue = DispatchQueue(label: "com.mysound.bridge")
+    private let queueKey = DispatchSpecificKey<Void>()
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
     private let stateLock = NSLock()
     private let tabBroadcaster = StreamBroadcaster<[BrowserTab]>(initialValue: [])
     private let connectionStateBroadcaster = StreamBroadcaster<BridgeConnectionState>(initialValue: .stopped)
@@ -53,6 +56,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     ) {
         self.requestedPort = port
         self.allowedOriginSchemes = Set(allowedOriginSchemes.map { $0.lowercased() })
+        self.queue.setSpecific(key: self.queueKey, value: ())
     }
 
     deinit {
@@ -170,10 +174,13 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         clientIndex.removeAll()
 
         if wasActive {
-            tabBroadcaster.send([])
             connectionStateBroadcaster.send(.stopped)
         }
         stateLock.unlock()
+
+        if wasActive {
+            tabBroadcaster.sendIfChanged([])
+        }
 
         activeTimer?.cancel()
         for connection in activeConnections {
@@ -288,8 +295,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             sessions.removeAll()
             clientIndex.removeAll()
 
-            tabBroadcaster.sendIfChanged([])
             connectionStateBroadcaster.send(.failed(error.localizedDescription))
+            stateLock.unlock()
+            tabBroadcaster.sendIfChanged([])
+            timerToCancel?.cancel()
+            for connection in connectionsToCancel {
+                connection.cancel()
+            }
+            listenerToCancel?.cancel()
+            return
 
         case .cancelled:
             timerToCancel = heartbeatTimer
@@ -304,8 +318,14 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             sessions.removeAll()
             clientIndex.removeAll()
 
-            tabBroadcaster.sendIfChanged([])
             connectionStateBroadcaster.sendIfChanged(.stopped)
+            stateLock.unlock()
+            tabBroadcaster.sendIfChanged([])
+            timerToCancel?.cancel()
+            for connection in connectionsToCancel {
+                connection.cancel()
+            }
+            return
 
         case .setup, .waiting:
             break
@@ -404,7 +424,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         }
 
         if wsMetadata?.opcode == .text, let data = content {
-            if let message = try? JSONDecoder().decode(ClientMessage.self, from: data) {
+            if let message = try? decoder.decode(ClientMessage.self, from: data) {
                 processClientMessage(message, from: sessionID)
             }
         }
@@ -455,13 +475,17 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             sessions[sessionID] = session
             clientIndex[clientId] = sessionID
 
+            var tabsSnapshotToEmit: [BrowserTab]?
             if removedTabs {
-                emitTabsLocked()
+                tabsSnapshotToEmit = Self.mergedSortedTabs(from: sessions)
             }
             emitConnectionStateLocked()
             let connection = session.connection
             stateLock.unlock()
 
+            if let tabsSnapshotToEmit {
+                tabBroadcaster.sendIfChanged(tabsSnapshotToEmit)
+            }
             replacedConnection?.cancel()
             send(.welcome(version: Self.supportedProtocolVersion, serverName: "My-Sound"), on: connection, sessionID: sessionID)
             send(.requestSync, on: connection, sessionID: sessionID)
@@ -488,8 +512,10 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             session.tabs = updatedTabs
             session.lastSeen = Date()
             sessions[sessionID] = session
-            emitTabsLocked()
+            let tabsSnapshot = Self.mergedSortedTabs(from: sessions)
             stateLock.unlock()
+
+            tabBroadcaster.sendIfChanged(tabsSnapshot)
 
         case let .tabState(clientId, tabId, gain, muted, captureState, errorMessage):
             stateLock.lock()
@@ -502,6 +528,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             }
 
             session.lastSeen = Date()
+            var tabsSnapshot: [BrowserTab]?
             if var tab = session.tabs[tabId] {
                 tab.gain = GainLimits.clamp(gain)
                 tab.isMuted = muted
@@ -509,11 +536,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
                 tab.errorMessage = errorMessage
                 session.tabs[tabId] = tab
                 sessions[sessionID] = session
-                emitTabsLocked()
+                tabsSnapshot = Self.mergedSortedTabs(from: sessions)
             } else {
                 sessions[sessionID] = session
             }
             stateLock.unlock()
+
+            if let tabsSnapshot {
+                tabBroadcaster.sendIfChanged(tabsSnapshot)
+            }
 
         case .pong:
             stateLock.lock()
@@ -602,7 +633,13 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     // MARK: - Helpers
 
     private func send(_ message: ServerMessage, on connection: NWConnection, sessionID: UUID) {
-        guard let data = try? JSONEncoder().encode(message) else { return }
+        let encodedData: Data?
+        if DispatchQueue.getSpecific(key: queueKey) != nil {
+            encodedData = try? encoder.encode(message)
+        } else {
+            encodedData = try? JSONEncoder().encode(message)
+        }
+        guard let data = encodedData else { return }
         let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
         let context = NWConnection.ContentContext(identifier: "text", metadata: [metadata])
         connection.send(
@@ -623,23 +660,28 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         mutate: (inout BrowserTab) -> Void
     ) -> (sessionID: UUID, connection: NWConnection)? {
         stateLock.lock()
-        defer { stateLock.unlock() }
-
         guard isStarted,
               let sessionID = clientIndex[clientId],
               var session = sessions[sessionID],
               session.isReady else {
+            stateLock.unlock()
             return nil
         }
 
+        var tabsSnapshot: [BrowserTab]?
         if var tab = session.tabs[tabId] {
             mutate(&tab)
             session.tabs[tabId] = tab
             sessions[sessionID] = session
-            emitTabsLocked()
+            tabsSnapshot = Self.mergedSortedTabs(from: sessions)
         }
+        let target = (sessionID, session.connection)
+        stateLock.unlock()
 
-        return (sessionID, session.connection)
+        if let tabsSnapshot {
+            tabBroadcaster.sendIfChanged(tabsSnapshot)
+        }
+        return target
     }
 
     private func activeReadyConnections() -> [(UUID, NWConnection)] {
@@ -679,20 +721,19 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             clientIndex.removeValue(forKey: clientId)
         }
 
+        var tabsSnapshot: [BrowserTab]?
         if !removedSession.tabs.isEmpty {
-            emitTabsLocked()
+            tabsSnapshot = Self.mergedSortedTabs(from: sessions)
         }
         emitConnectionStateLocked()
         stateLock.unlock()
 
+        if let tabsSnapshot {
+            tabBroadcaster.sendIfChanged(tabsSnapshot)
+        }
         if cancelConnection {
             removedSession.connection.cancel()
         }
-    }
-
-    private func emitTabsLocked() {
-        let merged = Self.mergedSortedTabs(from: sessions)
-        tabBroadcaster.sendIfChanged(merged)
     }
 
     private func emitConnectionStateLocked() {
