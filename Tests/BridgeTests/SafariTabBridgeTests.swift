@@ -506,6 +506,16 @@ struct SafariTabBridgeTests {
         #expect(tab.cleanTitle == "Amiga Mía - YouTube (Video Oficial)")
         #expect(BrowserTab.stripNotificationPrefix(from: "   (12) Inbox - Gmail") == "Inbox - Gmail")
 
+        // Calling setTabVolume > 1.0 on a CORS-blocked tab (supportsBoost == false) clamps cached & dispatched gain to 1.0
+        bridge.setTabVolume(clientId: SafariTabBridge.clientId, tabId: 777, gain: 1.8)
+        let stillCapped = await waitUntilCondition {
+            guard let updated = await tabBox.latest?.first else { return false }
+            return updated.gain <= 1.0
+        }
+        #expect(stillCapped)
+        let latestGain = await tabBox.latest?.first?.gain ?? 99
+        #expect(abs(latestGain - 1.0) < 0.001)
+
         bridge.stop()
     }
 }

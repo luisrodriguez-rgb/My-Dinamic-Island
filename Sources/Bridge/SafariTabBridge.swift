@@ -165,12 +165,11 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         guard clientId == Self.clientId else { return }
         let clampedGain = GainLimits.clamp(gain)
 
+        var effectiveGain = clampedGain
         var resolvedMute: Bool?
         mutateCachedTab(tabId: tabId) { tab in
-            tab.gain = clampedGain
-            if clampedGain > GainLimits.unity + 0.005 {
-                // Keep existing state until Boost check updates captureState if supported.
-            }
+            effectiveGain = tab.supportsBoost ? clampedGain : min(GainLimits.unity, clampedGain)
+            tab.gain = effectiveGain
             resolvedMute = tab.isMuted
         }
 
@@ -179,7 +178,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             lock.unlock()
             return
         }
-        pendingVolumeByTab[tabId] = (gain: clampedGain, muted: resolvedMute)
+        pendingVolumeByTab[tabId] = (gain: effectiveGain, muted: resolvedMute)
         lastCommandTimeByTab[tabId] = .now
         let shouldSchedule = !volumeFlushScheduled
         volumeFlushScheduled = true
@@ -1210,6 +1209,10 @@ var PAGE_COMMAND_FN = function(cmd) {
       if (sawSourceElement && !anyBoostEligible) {
         supportsBoost = false;
         st.boostCorsBlocked = true;
+        if (st.gain > 1.0) {
+          st.gain = 1.0;
+          st.hasOverride = st.muted;
+        }
       }
 
       if (st.boostActive) {
