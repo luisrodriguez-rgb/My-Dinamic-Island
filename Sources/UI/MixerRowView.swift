@@ -35,9 +35,12 @@ struct MixerRowView: View {
     let gain: Float
     let isMuted: Bool
     let isPlaying: Bool?
+    let currentTime: Double?
+    let duration: Double?
     let onGainChange: (Float) -> Void
     let onToggleMute: () -> Void
     let onTogglePlayPause: (() -> Void)?
+    let onSeekBy: ((Double) -> Void)?
     let onFocus: (() -> Void)?
 
     init(
@@ -49,9 +52,12 @@ struct MixerRowView: View {
         gain: Float,
         isMuted: Bool,
         isPlaying: Bool? = nil,
+        currentTime: Double? = nil,
+        duration: Double? = nil,
         onGainChange: @escaping (Float) -> Void,
         onToggleMute: @escaping () -> Void,
         onTogglePlayPause: (() -> Void)? = nil,
+        onSeekBy: ((Double) -> Void)? = nil,
         onFocus: (() -> Void)? = nil
     ) {
         self.title = title
@@ -62,9 +68,12 @@ struct MixerRowView: View {
         self.gain = gain
         self.isMuted = isMuted
         self.isPlaying = isPlaying
+        self.currentTime = currentTime
+        self.duration = duration
         self.onGainChange = onGainChange
         self.onToggleMute = onToggleMute
         self.onTogglePlayPause = onTogglePlayPause
+        self.onSeekBy = onSeekBy
         self.onFocus = onFocus
     }
 
@@ -112,6 +121,7 @@ struct MixerRowView: View {
         onGainChange: @escaping (Float) -> Void,
         onToggleMute: @escaping () -> Void,
         onTogglePlayPause: (() -> Void)? = nil,
+        onSeekBy: ((Double) -> Void)? = nil,
         onFocusTab: (() -> Void)? = nil
     ) {
         let parsedURL = (tab.favIconUrl ?? tab.artworkUrl).flatMap(Self.sanitizedFaviconURL)
@@ -143,7 +153,8 @@ struct MixerRowView: View {
         }
         let subtitle = subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
 
-        let supportsPlayPause = tab.hasMedia == true || tab.isPlaying != nil || tab.audible
+        let supportsPlayPause = tab.supportsPlaybackControls
+        let supportsSeek = tab.supportsSeekControls
 
         self.init(
             title: tab.title.isEmpty ? "Pestaña sin título" : tab.title,
@@ -154,96 +165,170 @@ struct MixerRowView: View {
             gain: tab.gain,
             isMuted: tab.isMuted,
             isPlaying: tab.isPlaying ?? (tab.audible ? true : nil),
+            currentTime: tab.currentTime,
+            duration: tab.duration,
             onGainChange: onGainChange,
             onToggleMute: onToggleMute,
             onTogglePlayPause: supportsPlayPause ? onTogglePlayPause : nil,
+            onSeekBy: supportsSeek ? onSeekBy : nil,
             onFocus: onFocusTab
         )
     }
 
     var body: some View {
-        HStack(spacing: 8) {
-            iconView
-                .frame(width: 24, height: 24)
-                .overlay(alignment: .bottomTrailing) {
-                    if isActive {
-                        Circle()
-                            .fill(Color.green)
-                            .frame(width: 7, height: 7)
-                            .overlay {
-                                Circle()
-                                    .strokeBorder(Color.black, lineWidth: 1.2)
-                            }
-                            .offset(x: 2, y: 2)
+        VStack(spacing: 6) {
+            HStack(spacing: 8) {
+                iconView
+                    .frame(width: 24, height: 24)
+                    .overlay(alignment: .bottomTrailing) {
+                        if isActive {
+                            Circle()
+                                .fill(Color.green)
+                                .frame(width: 7, height: 7)
+                                .overlay {
+                                    Circle()
+                                        .strokeBorder(Color.black.opacity(0.85), lineWidth: 1.2)
+                                }
+                                .offset(x: 2, y: 2)
+                        }
                     }
-                }
-                .onTapGesture {
-                    onFocus?()
-                }
-                .help(onFocus == nil ? title : "Ir a «\(title)»")
+                    .onTapGesture {
+                        onFocus?()
+                    }
+                    .pointingHandCursor(enabled: onFocus != nil)
+                    .help(onFocus == nil ? title : "Ir a «\(title)»")
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(title)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(isMuted ? .secondary : .primary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if let badge {
-                    badgeView(badge)
-                } else if let subtitle {
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(title)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(isMuted ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.tail)
+
+                    if let badge {
+                        badgeView(badge)
+                    } else if let subtitle {
+                        Text(subtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+
+                HStack(spacing: 5) {
+                    Button(action: onToggleMute) {
+                        Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(isMuted ? Color.secondary : Color.primary)
+                            .contentTransition(.symbolEffect(.replace))
+                    }
+                    .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7, activeTint: isMuted ? .red : nil))
+                    .help(isMuted ? "Reactivar sonido" : "Silenciar")
+
+                    VolumeSliderView(
+                        value: gain,
+                        isMuted: isMuted,
+                        accessibilityLabel: title,
+                        onChange: onGainChange
+                    )
+                    .frame(width: 108)
+
+                    Text(readoutText)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(readoutColor)
+                        .frame(width: 38, alignment: .trailing)
                 }
             }
-            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 5) {
-                if let onTogglePlayPause {
-                    Button(action: onTogglePlayPause) {
-                        Image(systemName: (isPlaying ?? true) ? "pause.fill" : "play.fill")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.primary.opacity(0.9))
-                            .frame(width: 20, height: 22)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help((isPlaying ?? true) ? "Pausar sin cambiar de pestaña" : "Reanudar reproducción")
-                }
+            if onTogglePlayPause != nil || onSeekBy != nil {
+                Divider()
+                    .overlay(Color.white.opacity(0.08))
 
-                Button(action: onToggleMute) {
-                    Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(isMuted ? Color.secondary : Color.primary)
-                        .frame(width: 20, height: 22)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(isMuted ? "Reactivar sonido" : "Silenciar")
-
-                VolumeSliderView(
-                    value: gain,
-                    isMuted: isMuted,
-                    accessibilityLabel: title,
-                    onChange: onGainChange
-                )
-                .frame(width: 104)
-
-                Text(readoutText)
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(readoutColor)
-                    .frame(width: 38, alignment: .trailing)
+                inlineMediaBar
             }
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 7)
-        .background {
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.primary.opacity(0.065))
+        .padding(.vertical, 8)
+        .glassCard(cornerRadius: 11, isHighlighted: isActive && !isMuted)
+    }
+
+    private var inlineMediaBar: some View {
+        HStack(spacing: 6) {
+            if let onSeekBy {
+                Button {
+                    onSeekBy(-10)
+                } label: {
+                    Image(systemName: "gobackward.10")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .buttonStyle(GlassIconButtonStyle(size: 22, cornerRadius: 6))
+                .help("Retroceder 10 s")
+            }
+
+            if let onTogglePlayPause {
+                Button(action: onTogglePlayPause) {
+                    HStack(spacing: 4) {
+                        Image(systemName: (isPlaying ?? true) ? "pause.fill" : "play.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                            .contentTransition(.symbolEffect(.replace))
+                        Text((isPlaying ?? true) ? "Pausar" : "Reanudar")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(.black)
+                }
+                .buttonStyle(GlassPillButtonStyle(prominent: true))
+                .help((isPlaying ?? true) ? "Pausar sin cambiar de pestaña" : "Reanudar sin cambiar de pestaña")
+            }
+
+            if let onSeekBy {
+                Button {
+                    onSeekBy(10)
+                } label: {
+                    Image(systemName: "goforward.10")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                }
+                .buttonStyle(GlassIconButtonStyle(size: 22, cornerRadius: 6))
+                .help("Adelantar 10 s")
+            }
+
+            if let duration, duration > 0, let currentTime {
+                let progress = min(1, max(0, currentTime / duration))
+                HStack(spacing: 5) {
+                    GeometryReader { geo in
+                        ZStack(alignment: .leading) {
+                            Capsule()
+                                .fill(Color.white.opacity(0.14))
+                            Capsule()
+                                .fill(Color.white.opacity(0.85))
+                                .frame(width: max(3, geo.size.width * progress))
+                        }
+                    }
+                    .frame(height: 3)
+
+                    Text("\(Self.formatDuration(currentTime))/\(Self.formatDuration(duration))")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .fixedSize()
+                }
+                .padding(.leading, 2)
+            } else {
+                Spacer(minLength: 0)
+            }
+
+            if let onFocus {
+                Button(action: onFocus) {
+                    Image(systemName: "arrow.up.right.square")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(GlassIconButtonStyle(size: 22, cornerRadius: 6))
+                .help("Ir a esta pestaña")
+            }
         }
     }
 
@@ -337,5 +422,17 @@ struct MixerRowView: View {
     /// and size-bounded raster `data:image/*` URIs.
     internal static func sanitizedFaviconURL(_ raw: String) -> URL? {
         SafeFaviconValidator.sanitizedURL(raw)
+    }
+
+    private static func formatDuration(_ seconds: Double) -> String {
+        guard let clamped = GainLimits.clampMediaSeconds(seconds) else { return "0:00" }
+        let total = Int(clamped.rounded(.down))
+        let hours = total / 3600
+        let mins = (total % 3600) / 60
+        let secs = total % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, mins, secs)
+        }
+        return String(format: "%d:%02d", mins, secs)
     }
 }

@@ -12,6 +12,7 @@ public final class MixerViewModel {
     public private(set) var permissionStatus: AudioPermissionStatus = .unknown
     public private(set) var bridgeState: BridgeConnectionState = .stopped
     public private(set) var startupError: String?
+    public var selectedMediaTabID: String?
 
     @ObservationIgnored private let audioController: any AudioControllerProtocol
     @ObservationIgnored private let bridgeService: any BridgeServiceProtocol
@@ -55,15 +56,37 @@ public final class MixerViewModel {
         Set(tabs.map(\.browserName)).count > 1
     }
 
+    /// All browser tabs that expose a controllable media player (excludes calls/notification pings).
+    public var mediaTabs: [BrowserTab] {
+        tabs.filter(\.supportsPlaybackControls)
+    }
+
     /// Primary browser media tab highlighted in the Dynamic Island Now Playing strip.
     public var primaryMediaTab: BrowserTab? {
-        if let playing = tabs.first(where: { $0.isPlaying == true }) {
-            return playing
+        let eligible = mediaTabs
+        if let selectedMediaTabID,
+           let selected = eligible.first(where: { $0.id == selectedMediaTabID }) {
+            return selected
         }
-        if let media = tabs.first(where: { $0.hasMedia == true }) {
-            return media
-        }
-        return tabs.first(where: \.audible)
+        return eligible.first(where: { $0.isPlaying == true }) ?? eligible.first
+    }
+
+    /// Pins a specific controllable media tab into the Dynamic Island hero strip.
+    public func selectMediaTab(_ tab: BrowserTab) {
+        guard tab.supportsPlaybackControls else { return }
+        selectedMediaTabID = tab.id
+    }
+
+    /// Cycles the highlighted media tab in the Dynamic Island hero strip when multiple media tabs exist.
+    public func cycleMediaTab(offset: Int) {
+        let eligible = mediaTabs
+        guard eligible.count > 1 else { return }
+        let currentIndex = primaryMediaTab.flatMap { current in
+            eligible.firstIndex(where: { $0.id == current.id })
+        } ?? 0
+        let count = eligible.count
+        let nextIndex = ((currentIndex + offset) % count + count) % count
+        selectedMediaTabID = eligible[nextIndex].id
     }
 
     /// Returns the icon of the primary active macOS application (for compact Dynamic Island display).
@@ -123,6 +146,10 @@ public final class MixerViewModel {
                 for await updatedTabs in tabStream {
                     guard !Task.isCancelled else { break }
                     self?.tabs = updatedTabs
+                    if let selectedID = self?.selectedMediaTabID,
+                       !updatedTabs.contains(where: { $0.id == selectedID && $0.supportsPlaybackControls }) {
+                        self?.selectedMediaTabID = nil
+                    }
                 }
             },
             Task { [weak self] in
@@ -198,8 +225,8 @@ public final class MixerViewModel {
     public func seekTab(tab: BrowserTab, deltaSeconds: Double) {
         if let index = tabs.firstIndex(where: { $0.id == tab.id }),
            let current = tabs[index].currentTime {
-            let maxTime = tabs[index].duration ?? .greatestFiniteMagnitude
-            tabs[index].currentTime = min(maxTime, max(0, current + deltaSeconds))
+            let maxTime = tabs[index].duration ?? GainLimits.maxMediaSeconds
+            tabs[index].currentTime = GainLimits.clampMediaSeconds(min(maxTime, max(0, current + deltaSeconds)))
         }
         bridgeService.seekTab(clientId: tab.clientId, tabId: tab.tabId, deltaSeconds: deltaSeconds)
     }

@@ -378,33 +378,53 @@ struct MixerViewModelTests {
             mediaTitle: "lofi hip hop radio",
             mediaArtist: "Lofi Girl"
         )
-        let braveTab = BrowserTab(
+        let secondMediaTab = BrowserTab(
+            clientId: "chrome-1",
+            browserName: "Chrome",
+            tabId: 11,
+            windowId: 1,
+            title: "Podcast",
+            url: "https://open.spotify.com/episode/xyz",
+            audible: false,
+            isPlaying: false,
+            hasMedia: true,
+            currentTime: 10,
+            duration: 1200
+        )
+        let meetTab = BrowserTab(
             clientId: "brave-1",
             browserName: "Brave",
             tabId: 20,
             windowId: 2,
             title: "Google Meet",
             url: "https://meet.google.com/abc-defg-hij",
-            audible: false,
+            audible: true,
             isPlaying: false,
-            hasMedia: true
+            hasMedia: false
         )
 
         let audio = MockAudioController(initialApps: MockAudioController.sampleApps)
         let bridge = MockBridgeService(
-            initialTabs: [braveTab, playingTab],
+            initialTabs: [meetTab, secondMediaTab, playingTab],
             initialConnectionState: .listening(port: 48921, connectedClients: 2)
         )
         let viewModel = MixerViewModel(audioController: audio, bridgeService: bridge)
         viewModel.start()
 
-        let ready = await waitUntil { viewModel.tabs.count == 2 }
+        let ready = await waitUntil { viewModel.tabs.count == 3 }
         #expect(ready)
         #expect(viewModel.hasMultipleBrowsers)
         #expect(viewModel.hasActiveAudio)
+        #expect(viewModel.mediaTabs.map(\.id) == [secondMediaTab.id, playingTab.id])
         #expect(viewModel.primaryMediaTab?.id == playingTab.id)
         #expect(playingTab.displayDomain == "youtube.com")
-        #expect(braveTab.displayDomain == "meet.google.com")
+        #expect(meetTab.displayDomain == "meet.google.com")
+        #expect(!meetTab.supportsPlaybackControls)
+
+        viewModel.cycleMediaTab(offset: 1)
+        #expect(viewModel.primaryMediaTab?.id == secondMediaTab.id)
+        viewModel.selectMediaTab(playingTab)
+        #expect(viewModel.primaryMediaTab?.id == playingTab.id)
 
         viewModel.toggleTabPlayPause(tab: playingTab)
         viewModel.seekTab(tab: playingTab, deltaSeconds: 10)

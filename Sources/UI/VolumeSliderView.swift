@@ -113,6 +113,7 @@ struct VolumeSliderView: View {
             }
         }
         .frame(height: 22)
+        .pointingHandCursor()
         .onChange(of: value) { _, newValue in
             if Date().timeIntervalSince(lastInteractionAt) > 0.35 {
                 scrollBaseValue = GainLimits.clamp(newValue)

@@ -40,9 +40,17 @@ public struct MixerPopoverView: View {
 
             footerBar
         }
-        .frame(width: 380)
+        .frame(width: 396)
         .frame(maxHeight: 540)
-        .background(.ultraThinMaterial)
+        .background(
+            LiquidGlassSurface(
+                shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+                material: .popover,
+                tintOpacity: 0.40,
+                borderOpacity: 0.5
+            )
+        )
+        .environment(\.colorScheme, .dark)
     }
 
     // MARK: - Header
@@ -73,10 +81,9 @@ public struct MixerPopoverView: View {
                 } label: {
                     Image(systemName: viewModel.isAnyUnmuted ? "speaker.slash" : "speaker.wave.2")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
+                        .contentTransition(.symbolEffect(.replace))
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
                 .disabled(!viewModel.hasControllableItems)
                 .keyboardShortcut("m", modifiers: .command)
                 .help(viewModel.isAnyUnmuted ? "Silenciar todo (⌘M)" : "Reactivar todo (⌘M)")
@@ -86,10 +93,8 @@ public struct MixerPopoverView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                         .font(.system(size: 12, weight: .medium))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(.borderless)
+                .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
                 .keyboardShortcut("r", modifiers: .command)
                 .help("Actualizar canales (⌘R)")
             }
@@ -258,6 +263,9 @@ public struct MixerPopoverView: View {
                             onTogglePlayPause: {
                                 viewModel.toggleTabPlayPause(tab: tab)
                             },
+                            onSeekBy: { delta in
+                                viewModel.seekTab(tab: tab, deltaSeconds: delta)
+                            },
                             onFocusTab: {
                                 viewModel.focusTab(tab: tab)
                             }
@@ -360,8 +368,8 @@ public struct MixerPopoverView: View {
             Button("Restablecer todo") {
                 viewModel.resetAll()
             }
-            .buttonStyle(.borderless)
-            .font(.system(size: 11.5, weight: .medium))
+            .buttonStyle(GlassPillButtonStyle())
+            .font(.system(size: 11, weight: .medium))
             .disabled(!viewModel.hasControllableItems)
             .keyboardShortcut("0", modifiers: .command)
             .help("Restablece el volumen al 100% en todas las apps y pestañas (⌘0)")
@@ -369,8 +377,8 @@ public struct MixerPopoverView: View {
             Button("Permisos") {
                 viewModel.openSystemAudioPermissions()
             }
-            .buttonStyle(.borderless)
-            .font(.system(size: 11.5))
+            .buttonStyle(GlassPillButtonStyle())
+            .font(.system(size: 11))
             .foregroundStyle(.secondary)
             .help("Abrir Privacidad y Seguridad > Grabación de audio del sistema")
 
@@ -379,8 +387,8 @@ public struct MixerPopoverView: View {
             Button("Salir") {
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.borderless)
-            .font(.system(size: 11.5, weight: .medium))
+            .buttonStyle(GlassPillButtonStyle())
+            .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.secondary)
             .keyboardShortcut("q", modifiers: .command)
             .help("Cerrar My-Sound y liberar todos los taps de audio (⌘Q)")
