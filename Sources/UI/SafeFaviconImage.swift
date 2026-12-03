@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import ImageIO
 import SwiftUI
 
 /// Hardened favicon URL validator, DNS/IP-literal SSRF guard, and no-redirect loader.
@@ -29,8 +30,8 @@ enum SafeFaviconValidator {
 
         if scheme == "data" {
             guard trimmed.utf8.count <= maxDataFaviconBytes else { return nil }
-            let lower = trimmed.lowercased()
-            guard allowedDataImagePrefixes.contains(where: { lower.hasPrefix($0) }) else {
+            let lowerPrefix = trimmed.prefix(40).lowercased()
+            guard allowedDataImagePrefixes.contains(where: { lowerPrefix.hasPrefix($0) }) else {
                 return nil
             }
             return url
@@ -219,7 +220,66 @@ enum SafeFaviconValidator {
     }
 }
 
-private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class FaviconMemoryCache: @unchecked Sendable {
+    static let shared = FaviconMemoryCache()
+
+    private let cache: NSCache<NSString, NSImage> = {
+        let c = NSCache<NSString, NSImage>()
+        c.countLimit = 64
+        c.totalCostLimit = 8 * 1024 * 1024
+        return c
+    }()
+
+    func image(for url: URL) -> NSImage? {
+        cache.object(forKey: url.absoluteString as NSString)
+    }
+
+    func insert(_ image: NSImage, for url: URL, cost: Int) {
+        cache.setObject(image, forKey: url.absoluteString as NSString, cost: max(1, cost))
+    }
+}
+
+private final class BoundedDownloadDelegate: NSObject, URLSessionDataDelegate, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct Transfer {
+        let maxBytes: Int
+        var buffer = Data()
+        var continuation: CheckedContinuation<Data?, Never>?
+        var completed = false
+    }
+
+    private let lock = NSLock()
+    private var transfers: [Int: Transfer] = [:]
+
+    func start(
+        task: URLSessionDataTask,
+        maxBytes: Int,
+        continuation: CheckedContinuation<Data?, Never>
+    ) {
+        lock.lock()
+        transfers[task.taskIdentifier] = Transfer(
+            maxBytes: maxBytes,
+            buffer: Data(),
+            continuation: continuation,
+            completed: false
+        )
+        lock.unlock()
+        task.resume()
+    }
+
+    private func finishTask(_ task: URLSessionTask, with data: Data?) {
+        lock.lock()
+        guard var transfer = transfers.removeValue(forKey: task.taskIdentifier),
+              !transfer.completed else {
+            lock.unlock()
+            return
+        }
+        transfer.completed = true
+        let cont = transfer.continuation
+        transfer.continuation = nil
+        lock.unlock()
+        cont?.resume(returning: data)
+    }
+
     func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
@@ -230,19 +290,95 @@ private final class NoRedirectSessionDelegate: NSObject, URLSessionTaskDelegate,
         // Refuse all HTTP redirects to prevent public URLs from bouncing into local/internal targets.
         completionHandler(nil)
     }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let http = response as? HTTPURLResponse,
+              (200...299).contains(http.statusCode) else {
+            completionHandler(.cancel)
+            finishTask(dataTask, with: nil)
+            return
+        }
+        if let mime = http.mimeType?.lowercased(), !mime.hasPrefix("image/") {
+            completionHandler(.cancel)
+            finishTask(dataTask, with: nil)
+            return
+        }
+
+        lock.lock()
+        let maxBytes = transfers[dataTask.taskIdentifier]?.maxBytes ?? SafeFaviconValidator.maxDownloadedBytes
+        if http.expectedContentLength > Int64(maxBytes) {
+            lock.unlock()
+            completionHandler(.cancel)
+            finishTask(dataTask, with: nil)
+            return
+        }
+        if http.expectedContentLength > 0 {
+            transfers[dataTask.taskIdentifier]?.buffer.reserveCapacity(Int(http.expectedContentLength))
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
+        lock.lock()
+        guard var transfer = transfers[dataTask.taskIdentifier] else {
+            lock.unlock()
+            return
+        }
+        if transfer.buffer.count + data.count > transfer.maxBytes {
+            transfers[dataTask.taskIdentifier] = nil
+            transfer.completed = true
+            let cont = transfer.continuation
+            lock.unlock()
+            dataTask.cancel()
+            cont?.resume(returning: nil)
+            return
+        }
+        transfer.buffer.append(data)
+        transfers[dataTask.taskIdentifier] = transfer
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didCompleteWithError error: Error?
+    ) {
+        guard error == nil else {
+            finishTask(task, with: nil)
+            return
+        }
+        lock.lock()
+        guard var transfer = transfers.removeValue(forKey: task.taskIdentifier),
+              !transfer.completed else {
+            lock.unlock()
+            return
+        }
+        transfer.completed = true
+        let resultData = transfer.buffer.isEmpty ? nil : transfer.buffer
+        let cont = transfer.continuation
+        lock.unlock()
+        cont?.resume(returning: resultData)
+    }
 }
 
-@MainActor
-private final class SafeFaviconCache {
-    static let shared = SafeFaviconCache()
+private actor SafeFaviconLoader {
+    static let shared = SafeFaviconLoader()
 
-    private let cache: NSCache<NSString, NSImage> = {
-        let c = NSCache<NSString, NSImage>()
-        c.countLimit = 64
-        return c
-    }()
+    private static let negativeCacheTTL: Duration = .seconds(300)
+    private static let maxNegativeEntries = 200
+    private static let maxThumbnailPixelSize = 96
 
-    private let sessionDelegate = NoRedirectSessionDelegate()
+    private let sessionDelegate = BoundedDownloadDelegate()
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.httpShouldSetCookies = false
@@ -253,68 +389,112 @@ private final class SafeFaviconCache {
         return URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
     }()
 
+    private var inFlight: [String: Task<NSImage?, Never>] = [:]
+    private var failedAt: [String: ContinuousClock.Instant] = [:]
+
     func image(for url: URL) async -> NSImage? {
-        let key = url.absoluteString as NSString
-        if let cached = cache.object(forKey: key) {
+        if let cached = FaviconMemoryCache.shared.image(for: url) {
             return cached
         }
 
-        if url.scheme?.lowercased() == "data" {
-            guard let data = try? Data(contentsOf: url),
-                  data.count <= SafeFaviconValidator.maxDataFaviconBytes,
-                  let image = NSImage(data: data) else {
+        let key = url.absoluteString
+        let now = ContinuousClock.now
+        if let failedTime = failedAt[key] {
+            if now - failedTime < Self.negativeCacheTTL {
                 return nil
             }
-            cache.setObject(image, forKey: key)
-            return image
+            failedAt.removeValue(forKey: key)
         }
 
-        guard let host = url.host else { return nil }
-        let isPublic = await Task.detached(priority: .utility) {
-            SafeFaviconValidator.resolvesOnlyToPublicAddresses(host: host)
-        }.value
-        guard isPublic else { return nil }
+        if let existingTask = inFlight[key] {
+            return await existingTask.value
+        }
+
+        let task = Task<NSImage?, Never> { [weak self] in
+            guard let self else { return nil }
+            return await self.fetchAndDecode(url: url)
+        }
+        inFlight[key] = task
+        let image = await task.value
+        inFlight.removeValue(forKey: key)
+
+        if let image {
+            failedAt.removeValue(forKey: key)
+            FaviconMemoryCache.shared.insert(image, for: url, cost: Self.estimatedByteCost(for: image))
+        } else {
+            if failedAt.count >= Self.maxNegativeEntries {
+                failedAt.removeAll(keepingCapacity: true)
+            }
+            failedAt[key] = ContinuousClock.now
+        }
+
+        return image
+    }
+
+    private func fetchAndDecode(url: URL) async -> NSImage? {
+        if url.scheme?.lowercased() == "data" {
+            guard let data = try? Data(contentsOf: url),
+                  data.count <= SafeFaviconValidator.maxDataFaviconBytes else {
+                return nil
+            }
+            return Self.decodeDownsampledImage(from: data)
+        }
+
+        guard let host = url.host,
+              SafeFaviconValidator.resolvesOnlyToPublicAddresses(host: host) else {
+            return nil
+        }
 
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 5.0)
         request.httpShouldHandleCookies = false
 
-        do {
-            let (bytes, response) = try await session.bytes(for: request)
-            guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode) else {
-                return nil
-            }
-            if let mime = http.mimeType?.lowercased(), !mime.hasPrefix("image/") {
-                return nil
-            }
-            let maxBytes = SafeFaviconValidator.maxDownloadedBytes
-            if http.expectedContentLength > Int64(maxBytes) {
-                return nil
-            }
+        let data = await downloadBounded(request: request)
+        guard let data else { return nil }
+        return Self.decodeDownsampledImage(from: data)
+    }
 
-            var data = Data()
-            if http.expectedContentLength > 0 {
-                data.reserveCapacity(Int(http.expectedContentLength))
+    private func downloadBounded(request: URLRequest) async -> Data? {
+        let task = session.dataTask(with: request)
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                sessionDelegate.start(
+                    task: task,
+                    maxBytes: SafeFaviconValidator.maxDownloadedBytes,
+                    continuation: continuation
+                )
             }
-            for try await byte in bytes {
-                if data.count >= maxBytes {
-                    return nil
-                }
-                data.append(byte)
-            }
-
-            guard let image = NSImage(data: data) else {
-                return nil
-            }
-            cache.setObject(image, forKey: key)
-            return image
-        } catch {
-            return nil
+        } onCancel: {
+            task.cancel()
         }
+    }
+
+    private static func decodeDownsampledImage(from data: Data) -> NSImage? {
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false
+        ]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxThumbnailPixelSize
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+            }
+        }
+        return NSImage(data: data)
+    }
+
+    private static func estimatedByteCost(for image: NSImage) -> Int {
+        if let rep = image.representations.first, rep.pixelsWide > 0, rep.pixelsHigh > 0 {
+            return rep.pixelsWide * rep.pixelsHigh * 4
+        }
+        return max(1024, Int(image.size.width * image.size.height) * 4)
     }
 }
 
-/// Safe SwiftUI favicon view backed by `SafeFaviconValidator` and `SafeFaviconCache`.
+/// Safe SwiftUI favicon view backed by `SafeFaviconValidator` and `FaviconMemoryCache` / `SafeFaviconLoader`.
 struct SafeFaviconImage<Fallback: View>: View {
     let url: URL?
     @ViewBuilder let fallback: () -> Fallback
@@ -322,9 +502,11 @@ struct SafeFaviconImage<Fallback: View>: View {
     @State private var loadedImage: NSImage?
 
     var body: some View {
+        let immediateHit = url.flatMap { FaviconMemoryCache.shared.image(for: $0) }
+        let displayImage = immediateHit ?? loadedImage
         Group {
-            if let loadedImage {
-                Image(nsImage: loadedImage)
+            if let displayImage {
+                Image(nsImage: displayImage)
                     .resizable()
                     .interpolation(.high)
                     .aspectRatio(contentMode: .fit)
@@ -334,9 +516,18 @@ struct SafeFaviconImage<Fallback: View>: View {
             }
         }
         .task(id: url) {
+            guard let url else {
+                loadedImage = nil
+                return
+            }
+            if let cached = FaviconMemoryCache.shared.image(for: url) {
+                loadedImage = cached
+                return
+            }
             loadedImage = nil
-            guard let url else { return }
-            loadedImage = await SafeFaviconCache.shared.image(for: url)
+            let fetched = await SafeFaviconLoader.shared.image(for: url)
+            guard !Task.isCancelled else { return }
+            loadedImage = fetched
         }
     }
 }

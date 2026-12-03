@@ -2,7 +2,33 @@ import AppKit
 import AudioEngine
 import Bridge
 import Darwin
+import os
 import UI
+
+/// Thread-safe shared activity flag signaling `SafariTabBridge` when CoreAudio detects active Safari playback.
+private final class SafariAudioActivityFlag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock(initialState: false)
+    private var safariBridge: SafariTabBridge?
+
+    func attach(safariBridge: SafariTabBridge) {
+        lock.withLock { _ in
+            self.safariBridge = safariBridge
+        }
+    }
+
+    var isSafariRunningOutput: Bool {
+        lock.withLock { $0 }
+    }
+
+    func update(running: Bool) {
+        let shouldTriggerSync: SafariTabBridge? = lock.withLock { state in
+            let changed = state != running
+            state = running
+            return (changed && running) ? safariBridge : nil
+        }
+        shouldTriggerSync?.requestSync()
+    }
+}
 
 /// Application delegate managing the Dynamic Island notch controller, global hotkey (`⌃⌥M`),
 /// optional menu bar item, POSIX signal cleanup, and deterministic CoreAudio teardown on quit.
@@ -15,11 +41,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var signalSources: [DispatchSourceSignal] = []
 
     override init() {
+        let safariFlag = SafariAudioActivityFlag()
+        let safariBridge = SafariTabBridge(shouldPollSafari: {
+            safariFlag.isSafariRunningOutput
+        })
+        safariFlag.attach(safariBridge: safariBridge)
+
+        let audioController = CoreAudioController(onSafariAudioRunningChanged: { running in
+            safariFlag.update(running: running)
+        })
+
         let vm = MixerViewModel(
-            audioController: CoreAudioController(),
+            audioController: audioController,
             bridgeService: CompositeBridgeService(
                 websocketBridge: WebSocketBridgeServer(),
-                safariBridge: SafariTabBridge()
+                safariBridge: safariBridge
             )
         )
         self.viewModel = vm

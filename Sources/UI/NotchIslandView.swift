@@ -1,6 +1,7 @@
 import AppKit
 import MySoundCore
 import Observation
+import QuartzCore
 import SwiftUI
 
 /// Observable presentation state mutated by `NotchIslandController` to drive smooth
@@ -25,7 +26,7 @@ public struct NotchIslandView: View {
     private let onCollapse: () -> Void
 
     public static let expandedWidth: CGFloat = 432
-    public static let collapsedWingWidth: CGFloat = 28
+    public static let collapsedWingWidth: CGFloat = 24
     public static let canvasHorizontalPadding: CGFloat = 20
     public static let canvasBottomPadding: CGFloat = 28
 
@@ -88,37 +89,40 @@ public struct NotchIslandView: View {
         let isExpanded = presentation.isExpanded
         let notchSize = presentation.notchSize
         let hasPhysicalNotch = presentation.hasPhysicalNotch
-        let showWings = viewModel.hasActiveAudio && !isExpanded
+        let hasActiveAudio = viewModel.hasActiveAudio
 
-        let targetWidth: CGFloat = isExpanded
-            ? Self.expandedWidth
-            : Self.collapsedWidth(notchSize: notchSize, hasActiveAudio: showWings)
-        let targetHeight: CGFloat = isExpanded
-            ? presentation.expandedHeight
-            : notchSize.height
+        let collapsedTargetWidth = Self.collapsedWidth(
+            notchSize: notchSize,
+            hasActiveAudio: hasActiveAudio
+        )
+        let targetWidth: CGFloat = isExpanded ? Self.expandedWidth : collapsedTargetWidth
+        let targetHeight: CGFloat = isExpanded ? presentation.expandedHeight : notchSize.height
 
         let islandShape = currentShape(isExpanded: isExpanded, hasPhysicalNotch: hasPhysicalNotch)
-        let showGlassSurface = isExpanded || !hasPhysicalNotch || showWings
+        let showGlassSurface = isExpanded || !hasPhysicalNotch || hasActiveAudio
 
         ZStack(alignment: .top) {
             Color.clear
 
             ZStack(alignment: .top) {
+                collapsedContent(
+                    notchSize: notchSize,
+                    hasPhysicalNotch: hasPhysicalNotch,
+                    showWings: hasActiveAudio
+                )
+                .frame(width: collapsedTargetWidth, height: notchSize.height)
+                .opacity(isExpanded ? 0 : 1)
+                .animation(.easeOut(duration: 0.08), value: isExpanded)
+                .allowsHitTesting(!isExpanded)
+
                 if isExpanded {
                     expandedContent(notchSize: notchSize, hasPhysicalNotch: hasPhysicalNotch)
                         .transition(
                             .asymmetric(
-                                insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top)),
-                                removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))
+                                insertion: .opacity.combined(with: .scale(scale: 0.95, anchor: .top)),
+                                removal: .opacity.combined(with: .scale(scale: 0.97, anchor: .top))
                             )
                         )
-                } else {
-                    collapsedContent(
-                        notchSize: notchSize,
-                        hasPhysicalNotch: hasPhysicalNotch,
-                        showWings: showWings
-                    )
-                    .transition(.opacity)
                 }
             }
             .frame(width: targetWidth, height: targetHeight, alignment: .top)
@@ -128,14 +132,14 @@ public struct NotchIslandView: View {
                         LiquidGlassSurface(
                             shape: islandShape,
                             material: .hudWindow,
-                            tintOpacity: isExpanded ? 0.42 : 0.48,
-                            borderOpacity: isExpanded ? 1.0 : 0.72
+                            tintOpacity: isExpanded ? 0.42 : 0.86,
+                            borderOpacity: isExpanded ? 1.0 : 0.28
                         )
 
-                        if showWings && hasPhysicalNotch {
+                        if hasActiveAudio && hasPhysicalNotch && !isExpanded {
                             // Keep hardware camera region optically black under the wings seam.
                             Rectangle()
-                                .fill(Color.black.opacity(0.92))
+                                .fill(Color.black.opacity(0.96))
                                 .frame(width: notchSize.width, height: notchSize.height)
                         }
                     }
@@ -161,12 +165,15 @@ public struct NotchIslandView: View {
             }
             .clipShape(islandShape)
             .shadow(
-                color: Color.black.opacity(isExpanded ? 0.44 : (showWings ? 0.24 : 0.0)),
-                radius: isExpanded ? 18 : (showWings ? 8 : 0),
-                y: isExpanded ? 8 : 3
+                color: isExpanded ? Color.black.opacity(0.42) : .clear,
+                radius: isExpanded ? 18 : 0,
+                y: isExpanded ? 8 : 0
             )
-            .animation(.spring(response: 0.36, dampingFraction: 0.82), value: showWings)
-            .animation(.easeOut(duration: 0.18), value: presentation.isHoveringNotch)
+            .animation(
+                isExpanded ? nil : .spring(response: 0.34, dampingFraction: 0.84),
+                value: hasActiveAudio
+            )
+            .animation(.easeOut(duration: 0.16), value: presentation.isHoveringNotch)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .environment(\.colorScheme, .dark)
@@ -283,9 +290,68 @@ public struct NotchIslandView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 11) {
-                    appsSection
-                    tabsSection
+                LazyVStack(alignment: .leading, spacing: 6) {
+                    sectionHeader(title: "Aplicaciones", count: viewModel.apps.count, systemImage: "macwindow")
+
+                    if viewModel.apps.isEmpty {
+                        emptyStateCard(
+                            systemImage: "speaker.wave.2",
+                            title: "Sin aplicaciones con audio activo",
+                            subtitle: "Reproduce audio en Safari, Spotify o Zoom para ajustarlo aquí."
+                        )
+                    } else {
+                        ForEach(viewModel.apps) { app in
+                            MixerRowView(
+                                app: app,
+                                icon: viewModel.appIcon(for: app),
+                                onGainChange: { gain in
+                                    viewModel.setAppVolume(appID: app.id, gain: gain)
+                                },
+                                onToggleMute: {
+                                    viewModel.toggleAppMute(appID: app.id)
+                                }
+                            )
+                        }
+                    }
+
+                    sectionHeader(title: "Pestañas del Navegador", count: viewModel.tabs.count, systemImage: "globe")
+                        .padding(.top, 5)
+
+                    SafariPermissionBanner(
+                        safariStatus: viewModel.safariStatus,
+                        onRetry: { viewModel.refresh() },
+                        onOpenAutomationSettings: { viewModel.openAutomationPermissions() }
+                    )
+
+                    if viewModel.tabs.isEmpty {
+                        emptyStateCard(
+                            systemImage: "puzzlepiece.extension",
+                            title: "Sin pestañas reproduciendo audio",
+                            subtitle: "Controla volumen, pausa y ±10s en YouTube, Meet o cursos sin cambiar de escritorio."
+                        )
+                    } else {
+                        ForEach(viewModel.tabs) { tab in
+                            MixerRowView(
+                                tab: tab,
+                                showBrowserName: viewModel.hasMultipleBrowsers,
+                                onGainChange: { gain in
+                                    viewModel.setTabVolume(tab: tab, gain: gain)
+                                },
+                                onToggleMute: {
+                                    viewModel.toggleTabMute(tab: tab)
+                                },
+                                onTogglePlayPause: {
+                                    viewModel.toggleTabPlayPause(tab: tab)
+                                },
+                                onSeekBy: { delta in
+                                    viewModel.seekTab(tab: tab, deltaSeconds: delta)
+                                },
+                                onFocusTab: {
+                                    viewModel.focusTab(tab: tab)
+                                }
+                            )
+                        }
+                    }
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
@@ -605,79 +671,6 @@ public struct NotchIslandView: View {
         .background(Color.red.opacity(0.14))
     }
 
-    private var appsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionHeader(title: "Aplicaciones", count: viewModel.apps.count, systemImage: "macwindow")
-
-            if viewModel.apps.isEmpty {
-                emptyStateCard(
-                    systemImage: "speaker.wave.2",
-                    title: "Sin aplicaciones con audio activo",
-                    subtitle: "Reproduce audio en Safari, Spotify o Zoom para ajustarlo aquí."
-                )
-            } else {
-                VStack(spacing: 6) {
-                    ForEach(viewModel.apps) { app in
-                        MixerRowView(
-                            app: app,
-                            icon: viewModel.appIcon(for: app),
-                            onGainChange: { gain in
-                                viewModel.setAppVolume(appID: app.id, gain: gain)
-                            },
-                            onToggleMute: {
-                                viewModel.toggleAppMute(appID: app.id)
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
-    private var tabsSection: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            sectionHeader(title: "Pestañas del Navegador", count: viewModel.tabs.count, systemImage: "globe")
-
-            SafariPermissionBanner(
-                safariStatus: viewModel.safariStatus,
-                onRetry: { viewModel.refresh() },
-                onOpenAutomationSettings: { viewModel.openAutomationPermissions() }
-            )
-
-            if viewModel.tabs.isEmpty {
-                emptyStateCard(
-                    systemImage: "puzzlepiece.extension",
-                    title: "Sin pestañas reproduciendo audio",
-                    subtitle: "Controla volumen, pausa y ±10s en YouTube, Meet o cursos sin cambiar de escritorio."
-                )
-            } else {
-                VStack(spacing: 6) {
-                    ForEach(viewModel.tabs) { tab in
-                        MixerRowView(
-                            tab: tab,
-                            showBrowserName: viewModel.hasMultipleBrowsers,
-                            onGainChange: { gain in
-                                viewModel.setTabVolume(tab: tab, gain: gain)
-                            },
-                            onToggleMute: {
-                                viewModel.toggleTabMute(tab: tab)
-                            },
-                            onTogglePlayPause: {
-                                viewModel.toggleTabPlayPause(tab: tab)
-                            },
-                            onSeekBy: { delta in
-                                viewModel.seekTab(tab: tab, deltaSeconds: delta)
-                            },
-                            onFocusTab: {
-                                viewModel.focusTab(tab: tab)
-                            }
-                        )
-                    }
-                }
-            }
-        }
-    }
-
     private func sectionHeader(title: String, count: Int, systemImage: String) -> some View {
         HStack(spacing: 5) {
             Image(systemName: systemImage)
@@ -765,36 +758,162 @@ public struct NotchIslandView: View {
     }
 }
 
-/// Smooth 4-bar cyan/blue/mint waveform visualizer that pauses cleanly when idle or muted.
-private struct EqualizerBarsView: View {
+/// GPU-composited CoreAnimation 4-bar waveform visualizer (0% SwiftUI/app CPU usage)
+/// that pauses automatically when muted, idle, or while displays sleep.
+private struct EqualizerBarsView: NSViewRepresentable {
     let isAnimating: Bool
     let isMuted: Bool
 
-    var body: some View {
-        if isAnimating && !isMuted {
-            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
-                bars(time: context.date.timeIntervalSinceReferenceDate)
-            }
-        } else {
-            bars(time: 0)
+    func makeNSView(context: Context) -> EqualizerBarsNSView {
+        let view = EqualizerBarsNSView()
+        view.update(isAnimating: isAnimating, isMuted: isMuted)
+        return view
+    }
+
+    func updateNSView(_ nsView: EqualizerBarsNSView, context: Context) {
+        nsView.update(isAnimating: isAnimating, isMuted: isMuted)
+    }
+}
+
+@MainActor
+private final class EqualizerBarsNSView: NSView {
+    private static let barCount = 4
+    private static let barWidth: CGFloat = 2.2
+    private static let barSpacing: CGFloat = 2.0
+    private static let barHeight: CGFloat = 12.0
+    private static let animationKey = "mysound.eq.scaleY"
+    private static let durations: [CFTimeInterval] = [0.46, 0.38, 0.52, 0.42]
+    private static let beginOffsets: [CFTimeInterval] = [0.00, 0.14, 0.27, 0.09]
+    private static let minScales: [CGFloat] = [0.30, 0.24, 0.34, 0.28]
+    private static let maxScales: [CGFloat] = [0.92, 1.00, 0.84, 0.96]
+
+    private var barLayers: [CAGradientLayer] = []
+    private var desiredAnimating = false
+    private var desiredMuted = false
+    private var isScreenAsleep = false
+    private nonisolated(unsafe) var sleepObservers: [NSObjectProtocol] = []
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        setupLayers()
+        registerSleepObservers()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        wantsLayer = true
+        setupLayers()
+        registerSleepObservers()
+    }
+
+    deinit {
+        let nc = NSWorkspace.shared.notificationCenter
+        for token in sleepObservers {
+            nc.removeObserver(token)
+        }
+        sleepObservers.removeAll()
+    }
+
+    override func layout() {
+        super.layout()
+        positionBarLayers()
+    }
+
+    func update(isAnimating: Bool, isMuted: Bool) {
+        let changed = isAnimating != desiredAnimating || isMuted != desiredMuted
+        desiredAnimating = isAnimating
+        desiredMuted = isMuted
+        if changed || barLayers.isEmpty {
+            applyVisualState()
         }
     }
 
-    private func bars(time: TimeInterval) -> some View {
-        HStack(spacing: 2) {
-            ForEach(0..<4, id: \.self) { index in
-                let phase = time * (4.6 + Double(index) * 1.15) + Double(index) * 1.3
-                let normalized = (isAnimating && !isMuted) ? (0.30 + 0.70 * (0.5 + 0.5 * sin(phase))) : 0.25
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: isMuted ? [.gray, .gray.opacity(0.6)] : [Color.cyan, Color.mint],
-                            startPoint: .bottom,
-                            endPoint: .top
-                        )
-                    )
-                    .frame(width: 2.2, height: 3.5 + CGFloat(normalized) * 9.5)
+    private func setupLayers() {
+        guard let root = layer, barLayers.isEmpty else { return }
+        for _ in 0..<Self.barCount {
+            let bar = CAGradientLayer()
+            bar.cornerRadius = Self.barWidth / 2
+            bar.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+            bar.startPoint = CGPoint(x: 0.5, y: 0.0)
+            bar.endPoint = CGPoint(x: 0.5, y: 1.0)
+            root.addSublayer(bar)
+            barLayers.append(bar)
+        }
+        positionBarLayers()
+    }
+
+    private func positionBarLayers() {
+        let totalWidth = CGFloat(Self.barCount) * Self.barWidth + CGFloat(Self.barCount - 1) * Self.barSpacing
+        let startX = (bounds.width - totalWidth) / 2
+        let midY = bounds.height / 2
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, bar) in barLayers.enumerated() {
+            let centerX = startX + CGFloat(idx) * (Self.barWidth + Self.barSpacing) + Self.barWidth / 2
+            bar.bounds = CGRect(x: 0, y: 0, width: Self.barWidth, height: Self.barHeight)
+            bar.position = CGPoint(x: centerX, y: midY)
+        }
+        CATransaction.commit()
+    }
+
+    private func registerSleepObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let sleepToken = nc.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isScreenAsleep = true
+                self?.applyVisualState()
             }
         }
+        let wakeToken = nc.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.isScreenAsleep = false
+                self?.applyVisualState()
+            }
+        }
+        sleepObservers = [sleepToken, wakeToken]
+    }
+
+    private func applyVisualState() {
+        let colors: [CGColor] = desiredMuted
+            ? [NSColor.systemGray.cgColor, NSColor.systemGray.withAlphaComponent(0.55).cgColor]
+            : [NSColor.systemCyan.cgColor, NSColor.systemTeal.cgColor]
+
+        let shouldAnimate = desiredAnimating && !desiredMuted && !isScreenAsleep
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (idx, bar) in barLayers.enumerated() {
+            bar.colors = colors
+            if shouldAnimate {
+                if bar.animation(forKey: Self.animationKey) == nil {
+                    bar.transform = CATransform3DMakeScale(1, Self.minScales[idx], 1)
+                    let anim = CABasicAnimation(keyPath: "transform.scale.y")
+                    anim.fromValue = Self.minScales[idx]
+                    anim.toValue = Self.maxScales[idx]
+                    anim.duration = Self.durations[idx]
+                    anim.autoreverses = true
+                    anim.repeatCount = .infinity
+                    anim.timeOffset = Self.beginOffsets[idx]
+                    anim.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+                    anim.isRemovedOnCompletion = false
+                    bar.add(anim, forKey: Self.animationKey)
+                }
+            } else {
+                bar.removeAnimation(forKey: Self.animationKey)
+                bar.transform = CATransform3DMakeScale(1, 0.28, 1)
+            }
+        }
+        CATransaction.commit()
     }
 }

@@ -28,10 +28,18 @@ public struct LiquidGlassBackdrop: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = material
-        nsView.blendingMode = blendingMode
-        nsView.state = .active
-        nsView.isEmphasized = isEmphasized
+        if nsView.material != material {
+            nsView.material = material
+        }
+        if nsView.blendingMode != blendingMode {
+            nsView.blendingMode = blendingMode
+        }
+        if nsView.state != .active {
+            nsView.state = .active
+        }
+        if nsView.isEmphasized != isEmphasized {
+            nsView.isEmphasized = isEmphasized
+        }
     }
 }
 
@@ -98,118 +106,63 @@ public struct LiquidGlassSurface<S: InsettableShape>: View {
     }
 }
 
-/// Transparent cursor-tracking helper view that applies `NSCursor.pointingHand` cleanly even inside
-/// non-activating panels and resets to `.arrow` when removed.
-private final class PointingCursorNSView: NSView {
-    private static var activeHoverCount = 0
+/// Reference-counted `NSCursor.pointingHand` stack manager with zero AppKit subview allocations.
+@MainActor
+internal final class PointingCursorCoordinator {
+    static let shared = PointingCursorCoordinator()
+    private var activeCount = 0
 
-    var isCursorEnabled = true {
-        didSet {
-            if oldValue != isCursorEnabled {
-                updateCursorNow()
-                window?.invalidateCursorRects(for: self)
-            }
+    func push() {
+        activeCount += 1
+        if activeCount == 1 {
+            NSCursor.pointingHand.push()
         }
     }
 
-    private var trackingArea: NSTrackingArea?
-    private var isInside = false
-    private var countedHover = false
-
-    override func hitTest(_ point: NSPoint) -> NSView? {
-        nil
-    }
-
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let existing = trackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func resetCursorRects() {
-        if isCursorEnabled {
-            addCursorRect(bounds, cursor: .pointingHand)
-        }
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
-        if isCursorEnabled {
-            NSCursor.pointingHand.set()
-        } else {
-            super.cursorUpdate(with: event)
-        }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        isInside = true
-        if !countedHover {
-            countedHover = true
-            Self.activeHoverCount += 1
-        }
-        updateCursorNow()
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        isInside = false
-        releaseHoverAndResetCursorIfIdle()
-    }
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            isInside = false
-            releaseHoverAndResetCursorIfIdle()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
-    private func releaseHoverAndResetCursorIfIdle() {
-        guard countedHover else { return }
-        countedHover = false
-        Self.activeHoverCount = max(0, Self.activeHoverCount - 1)
-        DispatchQueue.main.async {
-            if Self.activeHoverCount == 0 {
-                NSCursor.arrow.set()
-            }
-        }
-    }
-
-    private func updateCursorNow() {
-        guard isInside else { return }
-        if isCursorEnabled {
-            NSCursor.pointingHand.set()
-        } else {
-            releaseHoverAndResetCursorIfIdle()
+    func pop() {
+        guard activeCount > 0 else { return }
+        activeCount -= 1
+        if activeCount == 0 {
+            NSCursor.pop()
         }
     }
 }
 
-private struct PointingCursorOverlay: NSViewRepresentable {
+private struct PointingCursorModifier: ViewModifier {
     let enabled: Bool
+    @State private var isHovered = false
+    @State private var didPush = false
 
-    func makeNSView(context: Context) -> PointingCursorNSView {
-        let view = PointingCursorNSView()
-        view.isCursorEnabled = enabled
-        return view
+    func body(content: Content) -> some View {
+        content
+            .onHover { hovering in
+                isHovered = hovering
+                syncCursorState(active: hovering && enabled)
+            }
+            .onChange(of: enabled) { _, newValue in
+                syncCursorState(active: isHovered && newValue)
+            }
+            .onDisappear {
+                isHovered = false
+                syncCursorState(active: false)
+            }
     }
 
-    func updateNSView(_ nsView: PointingCursorNSView, context: Context) {
-        nsView.isCursorEnabled = enabled
+    private func syncCursorState(active: Bool) {
+        guard active != didPush else { return }
+        didPush = active
+        if active {
+            PointingCursorCoordinator.shared.push()
+        } else {
+            PointingCursorCoordinator.shared.pop()
+        }
     }
 }
 
 public extension View {
     /// Displays the pointing-hand cursor over interactive elements without leaking cursor state.
     func pointingHandCursor(enabled: Bool = true) -> some View {
-        background(PointingCursorOverlay(enabled: enabled).allowsHitTesting(false))
+        modifier(PointingCursorModifier(enabled: enabled))
     }
 }
 
@@ -238,6 +191,7 @@ public struct GlassIconButtonStyle: ButtonStyle {
 private struct GlassIconButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
+    @State private var didPushCursor = false
 
     let configuration: ButtonStyle.Configuration
     let size: CGFloat?
@@ -265,8 +219,25 @@ private struct GlassIconButtonBody: View {
             .animation(.spring(response: 0.16, dampingFraction: 0.68), value: configuration.isPressed)
             .onHover { hovering in
                 isHovered = hovering
+                syncCursor(active: hovering && isEnabled)
             }
-            .pointingHandCursor(enabled: isEnabled)
+            .onChange(of: isEnabled) { _, enabled in
+                syncCursor(active: isHovered && enabled)
+            }
+            .onDisappear {
+                isHovered = false
+                syncCursor(active: false)
+            }
+    }
+
+    private func syncCursor(active: Bool) {
+        guard active != didPushCursor else { return }
+        didPushCursor = active
+        if active {
+            PointingCursorCoordinator.shared.push()
+        } else {
+            PointingCursorCoordinator.shared.pop()
+        }
     }
 
     private var backgroundColor: Color {
@@ -293,6 +264,7 @@ public struct GlassPillButtonStyle: ButtonStyle {
 private struct GlassPillButtonBody: View {
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
+    @State private var didPushCursor = false
 
     let configuration: ButtonStyle.Configuration
     let prominent: Bool
@@ -323,8 +295,25 @@ private struct GlassPillButtonBody: View {
             .animation(.spring(response: 0.16, dampingFraction: 0.70), value: configuration.isPressed)
             .onHover { hovering in
                 isHovered = hovering
+                syncCursor(active: hovering && isEnabled)
             }
-            .pointingHandCursor(enabled: isEnabled)
+            .onChange(of: isEnabled) { _, enabled in
+                syncCursor(active: isHovered && enabled)
+            }
+            .onDisappear {
+                isHovered = false
+                syncCursor(active: false)
+            }
+    }
+
+    private func syncCursor(active: Bool) {
+        guard active != didPushCursor else { return }
+        didPushCursor = active
+        if active {
+            PointingCursorCoordinator.shared.push()
+        } else {
+            PointingCursorCoordinator.shared.pop()
+        }
     }
 }
 

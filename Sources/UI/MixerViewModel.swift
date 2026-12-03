@@ -7,18 +7,36 @@ import Observation
 @MainActor
 @Observable
 public final class MixerViewModel {
+    private enum CachedAppIcon {
+        case image(NSImage)
+        case missing
+    }
+
     public private(set) var apps: [AudioApp] = []
     public private(set) var tabs: [BrowserTab] = []
     public private(set) var permissionStatus: AudioPermissionStatus = .unknown
     public private(set) var bridgeState: BridgeConnectionState = .stopped
     public private(set) var safariStatus: SafariBridgeStatus = .inactive
     public private(set) var startupError: String?
-    public var selectedMediaTabID: String?
+    public var selectedMediaTabID: String? {
+        didSet {
+            guard selectedMediaTabID != oldValue else { return }
+            recomputeDerivedState()
+        }
+    }
+
+    public private(set) var isAnyUnmuted: Bool = false
+    public private(set) var hasControllableItems: Bool = false
+    public private(set) var hasActiveAudio: Bool = false
+    public private(set) var hasMultipleBrowsers: Bool = false
+    public private(set) var mediaTabs: [BrowserTab] = []
+    public private(set) var primaryMediaTab: BrowserTab? = nil
+    public private(set) var isSafariAudioRunning: Bool = false
 
     @ObservationIgnored private let audioController: any AudioControllerProtocol
     @ObservationIgnored private let bridgeService: any BridgeServiceProtocol
     @ObservationIgnored private var streamTasks: [Task<Void, Never>] = []
-    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+    @ObservationIgnored private var iconCache: [String: CachedAppIcon] = [:]
     @ObservationIgnored private var isStarted = false
 
     private static let audioCaptureSettingsURL = URL(
@@ -37,42 +55,6 @@ public final class MixerViewModel {
     ) {
         self.audioController = audioController
         self.bridgeService = bridgeService
-    }
-
-    /// True when at least one app or tab is currently unmuted.
-    public var isAnyUnmuted: Bool {
-        apps.contains(where: { !$0.isMuted }) || tabs.contains(where: { !$0.isMuted })
-    }
-
-    /// True when there is at least one app or tab available to control.
-    public var hasControllableItems: Bool {
-        !apps.isEmpty || !tabs.isEmpty
-    }
-
-    /// True when any active application or media tab is currently producing unmuted audio.
-    public var hasActiveAudio: Bool {
-        apps.contains(where: { $0.isRunningOutput && !$0.isMuted }) ||
-        tabs.contains(where: { ($0.audible || $0.isPlaying == true) && !$0.isMuted })
-    }
-
-    /// True when tabs from more than one Chromium browser are connected simultaneously.
-    public var hasMultipleBrowsers: Bool {
-        Set(tabs.map(\.browserName)).count > 1
-    }
-
-    /// All browser tabs that expose a controllable media player (excludes calls/notification pings).
-    public var mediaTabs: [BrowserTab] {
-        tabs.filter(\.supportsPlaybackControls)
-    }
-
-    /// Primary browser media tab highlighted in the Dynamic Island Now Playing strip.
-    public var primaryMediaTab: BrowserTab? {
-        let eligible = mediaTabs
-        if let selectedMediaTabID,
-           let selected = eligible.first(where: { $0.id == selectedMediaTabID }) {
-            return selected
-        }
-        return eligible.first(where: { $0.isPlaying == true }) ?? eligible.first
     }
 
     /// Pins a specific controllable media tab into the Dynamic Island hero strip.
@@ -150,11 +132,7 @@ public final class MixerViewModel {
             Task { [weak self] in
                 for await updatedTabs in tabStream {
                     guard !Task.isCancelled else { break }
-                    self?.tabs = updatedTabs
-                    if let selectedID = self?.selectedMediaTabID,
-                       !updatedTabs.contains(where: { $0.id == selectedID && $0.supportsPlaybackControls }) {
-                        self?.selectedMediaTabID = nil
-                    }
+                    self?.applyTabsUpdate(updatedTabs)
                 }
             },
             Task { [weak self] in
@@ -191,6 +169,7 @@ public final class MixerViewModel {
         let clamped = GainLimits.clamp(gain)
         if let index = apps.firstIndex(where: { $0.id == appID }) {
             apps[index].gain = clamped
+            recomputeDerivedState()
         }
         audioController.setVolume(forAppID: appID, gain: clamped)
     }
@@ -200,6 +179,7 @@ public final class MixerViewModel {
         guard let index = apps.firstIndex(where: { $0.id == appID }) else { return }
         let nextMuted = !apps[index].isMuted
         apps[index].isMuted = nextMuted
+        recomputeDerivedState()
         audioController.setMuted(forAppID: appID, muted: nextMuted)
     }
 
@@ -208,6 +188,7 @@ public final class MixerViewModel {
         let clamped = GainLimits.clamp(gain)
         if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
             tabs[index].gain = clamped
+            recomputeDerivedState()
         }
         bridgeService.setTabVolume(clientId: tab.clientId, tabId: tab.tabId, gain: clamped)
     }
@@ -219,6 +200,7 @@ public final class MixerViewModel {
         let nextMuted = !currentMuted
         if let index {
             tabs[index].isMuted = nextMuted
+            recomputeDerivedState()
         }
         bridgeService.setTabMuted(clientId: tab.clientId, tabId: tab.tabId, muted: nextMuted)
     }
@@ -228,6 +210,7 @@ public final class MixerViewModel {
         if let index = tabs.firstIndex(where: { $0.id == tab.id }),
            let currentPlaying = tabs[index].isPlaying {
             tabs[index].isPlaying = !currentPlaying
+            recomputeDerivedState()
         }
         bridgeService.toggleTabPlayPause(clientId: tab.clientId, tabId: tab.tabId)
     }
@@ -238,6 +221,7 @@ public final class MixerViewModel {
            let current = tabs[index].currentTime {
             let maxTime = tabs[index].duration ?? GainLimits.maxMediaSeconds
             tabs[index].currentTime = GainLimits.clampMediaSeconds(min(maxTime, max(0, current + deltaSeconds)))
+            recomputeDerivedState()
         }
         bridgeService.seekTab(clientId: tab.clientId, tabId: tab.tabId, deltaSeconds: deltaSeconds)
     }
@@ -249,18 +233,23 @@ public final class MixerViewModel {
 
     /// Resets all applications and browser tabs back to unity gain (`1.0`) and unmuted.
     public func resetAll() {
-        for index in apps.indices {
-            apps[index].gain = GainLimits.unity
-            apps[index].isMuted = false
+        var nextApps = apps
+        for index in nextApps.indices {
+            nextApps[index].gain = GainLimits.unity
+            nextApps[index].isMuted = false
         }
+        apps = nextApps
         audioController.resetAll()
 
-        let currentTabs = tabs
-        for index in tabs.indices {
-            tabs[index].gain = GainLimits.unity
-            tabs[index].isMuted = false
+        var nextTabs = tabs
+        for index in nextTabs.indices {
+            nextTabs[index].gain = GainLimits.unity
+            nextTabs[index].isMuted = false
         }
-        for tab in currentTabs {
+        tabs = nextTabs
+        recomputeDerivedState()
+
+        for tab in nextTabs {
             bridgeService.resetTab(clientId: tab.clientId, tabId: tab.tabId)
         }
     }
@@ -270,16 +259,25 @@ public final class MixerViewModel {
         guard hasControllableItems else { return }
         let targetMuted = isAnyUnmuted
 
-        for index in apps.indices {
-            apps[index].isMuted = targetMuted
-            audioController.setMuted(forAppID: apps[index].id, muted: targetMuted)
+        var nextApps = apps
+        for index in nextApps.indices {
+            nextApps[index].isMuted = targetMuted
+        }
+        apps = nextApps
+        for app in nextApps {
+            audioController.setMuted(forAppID: app.id, muted: targetMuted)
         }
 
-        for index in tabs.indices {
-            tabs[index].isMuted = targetMuted
+        var nextTabs = tabs
+        for index in nextTabs.indices {
+            nextTabs[index].isMuted = targetMuted
+        }
+        tabs = nextTabs
+        recomputeDerivedState()
+        for tab in nextTabs {
             bridgeService.setTabMuted(
-                clientId: tabs[index].clientId,
-                tabId: tabs[index].tabId,
+                clientId: tab.clientId,
+                tabId: tab.tabId,
                 muted: targetMuted
             )
         }
@@ -291,17 +289,29 @@ public final class MixerViewModel {
         bridgeService.requestSync()
     }
 
-    /// Returns a cached application icon for the given `AudioApp`, if available.
+    /// Requests an immediate browser bridge sync (Chrome/Safari) without forcing a CoreAudio process rescan.
+    public func refreshBridge() {
+        bridgeService.requestSync()
+    }
+
+    /// Returns a cached application icon (downscaled to `48×48`) for the given `AudioApp`, if available.
     public func appIcon(for app: AudioApp) -> NSImage? {
         if let cached = iconCache[app.id] {
-            return cached
+            switch cached {
+            case .image(let img):
+                return img
+            case .missing:
+                return nil
+            }
         }
         guard app.pid > 0,
-              let icon = NSRunningApplication(processIdentifier: app.pid)?.icon else {
+              let rawIcon = NSRunningApplication(processIdentifier: app.pid)?.icon else {
+            iconCache[app.id] = .missing
             return nil
         }
-        iconCache[app.id] = icon
-        return icon
+        let smallIcon = Self.downscaleIcon(rawIcon, targetSize: 48)
+        iconCache[app.id] = .image(smallIcon)
+        return smallIcon
     }
 
     /// Opens macOS System Settings directly to the Audio Capture privacy pane,
@@ -326,5 +336,79 @@ public final class MixerViewModel {
         apps = updatedApps
         let activeIDs = Set(updatedApps.map(\.id))
         iconCache = iconCache.filter { activeIDs.contains($0.key) }
+        recomputeDerivedState()
+    }
+
+    private func applyTabsUpdate(_ updatedTabs: [BrowserTab]) {
+        tabs = updatedTabs
+        if let selectedID = selectedMediaTabID,
+           !updatedTabs.contains(where: { $0.id == selectedID && $0.supportsPlaybackControls }) {
+            selectedMediaTabID = nil
+            return
+        }
+        recomputeDerivedState()
+    }
+
+    private func recomputeDerivedState() {
+        let controllable = !apps.isEmpty || !tabs.isEmpty
+        if hasControllableItems != controllable {
+            hasControllableItems = controllable
+        }
+
+        let anyUnmuted = apps.contains(where: { !$0.isMuted }) || tabs.contains(where: { !$0.isMuted })
+        if isAnyUnmuted != anyUnmuted {
+            isAnyUnmuted = anyUnmuted
+        }
+
+        let activeAudio = apps.contains(where: { $0.isRunningOutput && !$0.isMuted }) ||
+            tabs.contains(where: { ($0.audible || $0.isPlaying == true) && !$0.isMuted })
+        if hasActiveAudio != activeAudio {
+            hasActiveAudio = activeAudio
+        }
+
+        let safariRunning = apps.contains(where: {
+            $0.bundleIdentifier == "com.apple.Safari" && $0.isRunningOutput
+        })
+        if isSafariAudioRunning != safariRunning {
+            isSafariAudioRunning = safariRunning
+        }
+
+        var browserNames: Set<String> = []
+        var nextMediaTabs: [BrowserTab] = []
+        for tab in tabs {
+            browserNames.insert(tab.browserName)
+            if tab.supportsPlaybackControls {
+                nextMediaTabs.append(tab)
+            }
+        }
+
+        let multipleBrowsers = browserNames.count > 1
+        if hasMultipleBrowsers != multipleBrowsers {
+            hasMultipleBrowsers = multipleBrowsers
+        }
+
+        if mediaTabs != nextMediaTabs {
+            mediaTabs = nextMediaTabs
+        }
+
+        let nextPrimary: BrowserTab?
+        if let selectedMediaTabID,
+           let selected = nextMediaTabs.first(where: { $0.id == selectedMediaTabID }) {
+            nextPrimary = selected
+        } else {
+            nextPrimary = nextMediaTabs.first(where: { $0.isPlaying == true }) ?? nextMediaTabs.first
+        }
+        if primaryMediaTab != nextPrimary {
+            primaryMediaTab = nextPrimary
+        }
+    }
+
+    private static func downscaleIcon(_ source: NSImage, targetSize: CGFloat) -> NSImage {
+        let outSize = NSSize(width: targetSize, height: targetSize)
+        return NSImage(size: outSize, flipped: false) { rect in
+            NSGraphicsContext.current?.imageInterpolation = .high
+            source.draw(in: rect, from: .zero, operation: .copy, fraction: 1.0)
+            return true
+        }
     }
 }
