@@ -279,15 +279,30 @@ private final class SafeFaviconCache {
         request.httpShouldHandleCookies = false
 
         do {
-            let (data, response) = try await session.data(for: request)
+            let (bytes, response) = try await session.bytes(for: request)
             guard let http = response as? HTTPURLResponse,
-                  (200...299).contains(http.statusCode),
-                  data.count <= SafeFaviconValidator.maxDownloadedBytes else {
+                  (200...299).contains(http.statusCode) else {
                 return nil
             }
             if let mime = http.mimeType?.lowercased(), !mime.hasPrefix("image/") {
                 return nil
             }
+            let maxBytes = SafeFaviconValidator.maxDownloadedBytes
+            if http.expectedContentLength > Int64(maxBytes) {
+                return nil
+            }
+
+            var data = Data()
+            if http.expectedContentLength > 0 {
+                data.reserveCapacity(Int(http.expectedContentLength))
+            }
+            for try await byte in bytes {
+                if data.count >= maxBytes {
+                    return nil
+                }
+                data.append(byte)
+            }
+
             guard let image = NSImage(data: data) else {
                 return nil
             }
