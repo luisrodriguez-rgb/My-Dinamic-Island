@@ -44,6 +44,39 @@ public final class MixerViewModel {
         !apps.isEmpty || !tabs.isEmpty
     }
 
+    /// True when any active application or media tab is currently producing unmuted audio.
+    public var hasActiveAudio: Bool {
+        apps.contains(where: { $0.isRunningOutput && !$0.isMuted }) ||
+        tabs.contains(where: { ($0.audible || $0.isPlaying == true) && !$0.isMuted })
+    }
+
+    /// True when tabs from more than one Chromium browser are connected simultaneously.
+    public var hasMultipleBrowsers: Bool {
+        Set(tabs.map(\.browserName)).count > 1
+    }
+
+    /// Primary browser media tab highlighted in the Dynamic Island Now Playing strip.
+    public var primaryMediaTab: BrowserTab? {
+        if let playing = tabs.first(where: { $0.isPlaying == true }) {
+            return playing
+        }
+        if let media = tabs.first(where: { $0.hasMedia == true }) {
+            return media
+        }
+        return tabs.first(where: \.audible)
+    }
+
+    /// Returns the icon of the primary active macOS application (for compact Dynamic Island display).
+    public var primaryActiveAppIcon: NSImage? {
+        if let active = apps.first(where: { $0.isRunningOutput && !$0.isMuted }) {
+            return appIcon(for: active)
+        }
+        if let first = apps.first {
+            return appIcon(for: first)
+        }
+        return nil
+    }
+
     /// Starts both audio and bridge services and begins consuming their update streams.
     /// Calling `start()` while already started is a no-op.
     public func start() {
@@ -150,6 +183,30 @@ public final class MixerViewModel {
             tabs[index].isMuted = nextMuted
         }
         bridgeService.setTabMuted(clientId: tab.clientId, tabId: tab.tabId, muted: nextMuted)
+    }
+
+    /// Toggles play/pause for media inside a browser tab without switching tabs or Spaces.
+    public func toggleTabPlayPause(tab: BrowserTab) {
+        if let index = tabs.firstIndex(where: { $0.id == tab.id }),
+           let currentPlaying = tabs[index].isPlaying {
+            tabs[index].isPlaying = !currentPlaying
+        }
+        bridgeService.toggleTabPlayPause(clientId: tab.clientId, tabId: tab.tabId)
+    }
+
+    /// Seeks forward or backward inside a browser tab's active media element.
+    public func seekTab(tab: BrowserTab, deltaSeconds: Double) {
+        if let index = tabs.firstIndex(where: { $0.id == tab.id }),
+           let current = tabs[index].currentTime {
+            let maxTime = tabs[index].duration ?? .greatestFiniteMagnitude
+            tabs[index].currentTime = min(maxTime, max(0, current + deltaSeconds))
+        }
+        bridgeService.seekTab(clientId: tab.clientId, tabId: tab.tabId, deltaSeconds: deltaSeconds)
+    }
+
+    /// Brings the target browser window and tab to the foreground.
+    public func focusTab(tab: BrowserTab) {
+        bridgeService.focusTab(clientId: tab.clientId, tabId: tab.tabId)
     }
 
     /// Resets all applications and browser tabs back to unity gain (`1.0`) and unmuted.

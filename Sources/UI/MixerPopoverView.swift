@@ -248,11 +248,18 @@ public struct MixerPopoverView: View {
                     ForEach(viewModel.tabs) { tab in
                         MixerRowView(
                             tab: tab,
+                            showBrowserName: viewModel.hasMultipleBrowsers,
                             onGainChange: { gain in
                                 viewModel.setTabVolume(tab: tab, gain: gain)
                             },
                             onToggleMute: {
                                 viewModel.toggleTabMute(tab: tab)
+                            },
+                            onTogglePlayPause: {
+                                viewModel.toggleTabPlayPause(tab: tab)
+                            },
+                            onFocusTab: {
+                                viewModel.focusTab(tab: tab)
                             }
                         )
                     }

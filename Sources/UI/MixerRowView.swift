@@ -10,8 +10,6 @@ enum MixerRowIcon {
 
 struct MixerRowBadge {
     enum Style {
-        case neutral
-        case active
         case warning
         case error
     }
@@ -30,32 +28,44 @@ struct MixerRowBadge {
 /// Reusable mixer channel row supporting both macOS applications and browser tabs.
 struct MixerRowView: View {
     let title: String
+    let subtitle: String?
     let icon: MixerRowIcon
     let isActive: Bool
     let badge: MixerRowBadge?
     let gain: Float
     let isMuted: Bool
+    let isPlaying: Bool?
     let onGainChange: (Float) -> Void
     let onToggleMute: () -> Void
+    let onTogglePlayPause: (() -> Void)?
+    let onFocus: (() -> Void)?
 
     init(
         title: String,
+        subtitle: String? = nil,
         icon: MixerRowIcon,
         isActive: Bool,
         badge: MixerRowBadge? = nil,
         gain: Float,
         isMuted: Bool,
+        isPlaying: Bool? = nil,
         onGainChange: @escaping (Float) -> Void,
-        onToggleMute: @escaping () -> Void
+        onToggleMute: @escaping () -> Void,
+        onTogglePlayPause: (() -> Void)? = nil,
+        onFocus: (() -> Void)? = nil
     ) {
         self.title = title
+        self.subtitle = subtitle
         self.icon = icon
         self.isActive = isActive
         self.badge = badge
         self.gain = gain
         self.isMuted = isMuted
+        self.isPlaying = isPlaying
         self.onGainChange = onGainChange
         self.onToggleMute = onToggleMute
+        self.onTogglePlayPause = onTogglePlayPause
+        self.onFocus = onFocus
     }
 
     init(
@@ -77,20 +87,17 @@ struct MixerRowView: View {
                 style: .warning,
                 helpText: "Activa el permiso de grabación de audio del sistema para controlar \(app.name)."
             )
-        } else if app.isTapActive {
-            badge = MixerRowBadge(
-                text: "Tap activo",
-                style: .active,
-                helpText: "Process Tap de CoreAudio activo."
-            )
         } else {
             badge = nil
         }
 
+        let subtitle = app.isRunningOutput ? nil : "En pausa"
+
         self.init(
             title: app.name,
+            subtitle: subtitle,
             icon: .application(icon),
-            isActive: app.isRunningOutput || app.isTapActive,
+            isActive: app.isRunningOutput,
             badge: badge,
             gain: app.gain,
             isMuted: app.isMuted,
@@ -101,17 +108,21 @@ struct MixerRowView: View {
 
     init(
         tab: BrowserTab,
+        showBrowserName: Bool = false,
         onGainChange: @escaping (Float) -> Void,
-        onToggleMute: @escaping () -> Void
+        onToggleMute: @escaping () -> Void,
+        onTogglePlayPause: (() -> Void)? = nil,
+        onFocusTab: (() -> Void)? = nil
     ) {
-        let parsedURL = tab.favIconUrl.flatMap(Self.sanitizedFaviconURL)
+        let parsedURL = (tab.favIconUrl ?? tab.artworkUrl).flatMap(Self.sanitizedFaviconURL)
+
         let badge: MixerRowBadge?
         switch tab.captureState {
         case .needsActivation:
             badge = MixerRowBadge(
-                text: "Activar en extensión",
+                text: "Boost >100%: clic en extensión",
                 style: .warning,
-                helpText: tab.errorMessage ?? "Haz clic en el icono de My-Sound en \(tab.browserName) para activar la captura."
+                helpText: tab.errorMessage ?? "Haz clic en el icono de My-Sound en \(tab.browserName) para activar Boost >100%."
             )
         case .error:
             badge = MixerRowBadge(
@@ -119,21 +130,34 @@ struct MixerRowView: View {
                 style: .error,
                 helpText: tab.errorMessage ?? "No se pudo capturar el audio de esta pestaña."
             )
-        case .active:
-            badge = MixerRowBadge(text: tab.browserName, style: .active)
-        case .idle:
-            badge = MixerRowBadge(text: tab.browserName, style: .neutral)
+        case .active, .idle:
+            badge = nil
         }
+
+        var subtitleParts: [String] = []
+        if let domain = tab.displayDomain {
+            subtitleParts.append(domain)
+        }
+        if showBrowserName {
+            subtitleParts.append(tab.browserName)
+        }
+        let subtitle = subtitleParts.isEmpty ? nil : subtitleParts.joined(separator: " · ")
+
+        let supportsPlayPause = tab.hasMedia == true || tab.isPlaying != nil || tab.audible
 
         self.init(
             title: tab.title.isEmpty ? "Pestaña sin título" : tab.title,
+            subtitle: subtitle,
             icon: .favicon(parsedURL),
-            isActive: tab.audible || tab.captureState == .active,
+            isActive: tab.audible || tab.isPlaying == true,
             badge: badge,
             gain: tab.gain,
             isMuted: tab.isMuted,
+            isPlaying: tab.isPlaying ?? (tab.audible ? true : nil),
             onGainChange: onGainChange,
-            onToggleMute: onToggleMute
+            onToggleMute: onToggleMute,
+            onTogglePlayPause: supportsPlayPause ? onTogglePlayPause : nil,
+            onFocus: onFocusTab
         )
     }
 
@@ -148,31 +172,53 @@ struct MixerRowView: View {
                             .frame(width: 7, height: 7)
                             .overlay {
                                 Circle()
-                                    .strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.2)
+                                    .strokeBorder(Color.black, lineWidth: 1.2)
                             }
                             .offset(x: 2, y: 2)
                     }
                 }
+                .onTapGesture {
+                    onFocus?()
+                }
+                .help(onFocus == nil ? title : "Ir a «\(title)»")
 
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1.5) {
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(isMuted ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.tail)
 
                 if let badge {
                     badgeView(badge)
+                } else if let subtitle {
+                    Text(subtitle)
+                        .font(.system(size: 10))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
             }
             .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
+                if let onTogglePlayPause {
+                    Button(action: onTogglePlayPause) {
+                        Image(systemName: (isPlaying ?? true) ? "pause.fill" : "play.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.primary.opacity(0.9))
+                            .frame(width: 20, height: 22)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help((isPlaying ?? true) ? "Pausar sin cambiar de pestaña" : "Reanudar reproducción")
+                }
+
                 Button(action: onToggleMute) {
                     Image(systemName: isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(isMuted ? Color.secondary : Color.primary)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 20, height: 22)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -184,20 +230,20 @@ struct MixerRowView: View {
                     accessibilityLabel: title,
                     onChange: onGainChange
                 )
-                .frame(width: 112)
+                .frame(width: 104)
 
                 Text(readoutText)
-                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(readoutColor)
-                    .frame(width: 40, alignment: .trailing)
+                    .frame(width: 38, alignment: .trailing)
             }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background {
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.primary.opacity(0.045))
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                .fill(Color.primary.opacity(0.065))
         }
     }
 
@@ -213,12 +259,12 @@ struct MixerRowView: View {
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             } else {
                 Image(systemName: "app.fill")
-                    .font(.system(size: 16))
+                    .font(.system(size: 15))
                     .foregroundStyle(.secondary)
                     .frame(width: 24, height: 24)
                     .background(
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
-                            .fill(Color.primary.opacity(0.07))
+                            .fill(Color.primary.opacity(0.08))
                     )
             }
 
@@ -231,12 +277,12 @@ struct MixerRowView: View {
 
     private var faviconFallback: some View {
         Image(systemName: "globe")
-            .font(.system(size: 14))
+            .font(.system(size: 13))
             .foregroundStyle(.secondary)
             .frame(width: 24, height: 24)
             .background(
                 RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.primary.opacity(0.07))
+                    .fill(Color.primary.opacity(0.08))
             )
     }
 
@@ -244,10 +290,8 @@ struct MixerRowView: View {
     private func badgeView(_ badge: MixerRowBadge) -> some View {
         let style = badgeAppearance(for: badge.style)
         HStack(spacing: 3) {
-            if badge.style == .warning || badge.style == .error {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 8.5))
-            }
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 8.5))
             Text(badge.text)
                 .font(.system(size: 9.5, weight: .medium))
                 .lineLimit(1)
@@ -264,14 +308,10 @@ struct MixerRowView: View {
 
     private func badgeAppearance(for style: MixerRowBadge.Style) -> (foreground: Color, background: Color) {
         switch style {
-        case .neutral:
-            return (.secondary, Color.primary.opacity(0.07))
-        case .active:
-            return (.green, Color.green.opacity(0.14))
         case .warning:
-            return (.orange, Color.orange.opacity(0.16))
+            return (.orange, Color.orange.opacity(0.18))
         case .error:
-            return (.red, Color.red.opacity(0.15))
+            return (.red, Color.red.opacity(0.18))
         }
     }
 

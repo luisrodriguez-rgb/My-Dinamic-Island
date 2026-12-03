@@ -360,4 +360,69 @@ struct MixerViewModelTests {
         let hugeData = "data:image/png;base64," + String(repeating: "A", count: 70_000)
         #expect(MixerRowView.sanitizedFaviconURL(hugeData) == nil)
     }
+
+    @Test("Media playback actions, seek, focus, primaryMediaTab, and hasMultipleBrowsers")
+    func mediaPlaybackAndIslandHelpers() async {
+        let playingTab = BrowserTab(
+            clientId: "chrome-1",
+            browserName: "Chrome",
+            tabId: 10,
+            windowId: 1,
+            title: "Lofi Girl - YouTube",
+            url: "https://www.youtube.com/watch?v=jfKfPfyJRdk",
+            audible: true,
+            isPlaying: true,
+            hasMedia: true,
+            currentTime: 45,
+            duration: 300,
+            mediaTitle: "lofi hip hop radio",
+            mediaArtist: "Lofi Girl"
+        )
+        let braveTab = BrowserTab(
+            clientId: "brave-1",
+            browserName: "Brave",
+            tabId: 20,
+            windowId: 2,
+            title: "Google Meet",
+            url: "https://meet.google.com/abc-defg-hij",
+            audible: false,
+            isPlaying: false,
+            hasMedia: true
+        )
+
+        let audio = MockAudioController(initialApps: MockAudioController.sampleApps)
+        let bridge = MockBridgeService(
+            initialTabs: [braveTab, playingTab],
+            initialConnectionState: .listening(port: 48921, connectedClients: 2)
+        )
+        let viewModel = MixerViewModel(audioController: audio, bridgeService: bridge)
+        viewModel.start()
+
+        let ready = await waitUntil { viewModel.tabs.count == 2 }
+        #expect(ready)
+        #expect(viewModel.hasMultipleBrowsers)
+        #expect(viewModel.hasActiveAudio)
+        #expect(viewModel.primaryMediaTab?.id == playingTab.id)
+        #expect(playingTab.displayDomain == "youtube.com")
+        #expect(braveTab.displayDomain == "meet.google.com")
+
+        viewModel.toggleTabPlayPause(tab: playingTab)
+        viewModel.seekTab(tab: playingTab, deltaSeconds: 10)
+        viewModel.focusTab(tab: playingTab)
+
+        let actionsRecorded = await waitUntil {
+            bridge.recordedActions.contains(
+                MockBridgeService.RecordedAction(clientId: "chrome-1", action: "togglePlayPause", tabId: 10)
+            ) &&
+            bridge.recordedActions.contains(
+                MockBridgeService.RecordedAction(clientId: "chrome-1", action: "seekBy", tabId: 10, deltaSeconds: 10)
+            ) &&
+            bridge.recordedActions.contains(
+                MockBridgeService.RecordedAction(clientId: "chrome-1", action: "focusTab", tabId: 10)
+            )
+        }
+        #expect(actionsRecorded)
+
+        viewModel.stop()
+    }
 }
