@@ -1,3 +1,4 @@
+import { clampMediaSeconds } from "./gainLogic";
 import type {
   ContentMediaSnapshot,
   ContentRequest,
@@ -10,6 +11,7 @@ const PROGRESS_REPORT_INTERVAL_MS = 2000;
 let hasVolumeOverride = false;
 let desiredGain = 1.0;
 let desiredMuted = false;
+let everHadAudibleMedia = false;
 let lastProgressSentAt = 0;
 
 function isContentRequest(message: unknown): message is ContentRequest {
@@ -43,10 +45,27 @@ function collectMediaElements(
   return found;
 }
 
+function isControllableMediaElement(el: HTMLMediaElement): boolean {
+  if (hasVolumeOverride || everHadAudibleMedia) {
+    return true;
+  }
+  if (!el.muted && el.volume > 0.001) {
+    return true;
+  }
+  // Ignore silent muted autoplay background <video> loops (GIF-like banners).
+  if (typeof navigator !== "undefined" && navigator.mediaSession?.playbackState === "playing") {
+    return true;
+  }
+  return false;
+}
+
 function scoreElement(el: HTMLMediaElement): number {
   let score = 0;
   if (!el.paused && !el.ended) {
     score += 1000;
+  }
+  if (!el.muted && el.volume > 0.001) {
+    score += 200;
   }
   if (el.readyState >= 2) {
     score += 100;
@@ -66,15 +85,21 @@ function scoreElement(el: HTMLMediaElement): number {
   return score;
 }
 
-function pickPrimaryMediaElement(): HTMLMediaElement | null {
-  const elements = collectMediaElements(document);
-  if (elements.length === 0) {
+function pickPrimaryMediaElement(includeSilentFallback = false): HTMLMediaElement | null {
+  const all = collectMediaElements(document);
+  if (all.length === 0) {
     return null;
   }
-  let best = elements[0];
+  const candidates = all.filter(isControllableMediaElement);
+  const pool = candidates.length > 0 ? candidates : (includeSilentFallback ? all : []);
+  if (pool.length === 0) {
+    return null;
+  }
+
+  let best = pool[0];
   let bestScore = scoreElement(best);
-  for (let i = 1; i < elements.length; i += 1) {
-    const candidate = elements[i];
+  for (let i = 1; i < pool.length; i += 1) {
+    const candidate = pool[i];
     const candidateScore = scoreElement(candidate);
     if (candidateScore > bestScore) {
       best = candidate;
@@ -104,8 +129,8 @@ function applyVolumeToElements(): void {
   }
 }
 
-function buildMediaSnapshot(): ContentMediaSnapshot {
-  const primary = pickPrimaryMediaElement();
+function buildMediaSnapshot(includeSilentFallback = false): ContentMediaSnapshot {
+  const primary = pickPrimaryMediaElement(includeSilentFallback);
   const msMeta = typeof navigator !== "undefined" ? navigator.mediaSession?.metadata : null;
   const rawTitle = typeof msMeta?.title === "string" ? msMeta.title.trim() : "";
   const rawArtist = typeof msMeta?.artist === "string" ? msMeta.artist.trim() : "";
@@ -125,8 +150,12 @@ function buildMediaSnapshot(): ContentMediaSnapshot {
     };
   }
 
-  const currentTime = Number.isFinite(primary.currentTime) ? primary.currentTime : null;
-  const duration = Number.isFinite(primary.duration) && primary.duration > 0 ? primary.duration : null;
+  if (!primary.muted && primary.volume > 0.001) {
+    everHadAudibleMedia = true;
+  }
+
+  const currentTime = clampMediaSeconds(primary.currentTime);
+  const duration = primary.duration > 0 ? clampMediaSeconds(primary.duration) : null;
 
   return {
     hasMedia: true,
@@ -139,9 +168,9 @@ function buildMediaSnapshot(): ContentMediaSnapshot {
   };
 }
 
-function notifyBackgroundMediaState(): void {
-  const snapshot = buildMediaSnapshot();
-  if (!snapshot.hasMedia) {
+function notifyBackgroundMediaState(force = false): void {
+  const snapshot = buildMediaSnapshot(false);
+  if (!snapshot.hasMedia && !force) {
     return;
   }
   chrome.runtime
@@ -171,11 +200,11 @@ async function handleContentRequest(request: ContentRequest): Promise<ContentRes
           // Ignore detached media elements.
         }
       }
-      return { ok: true, media: buildMediaSnapshot() };
+      return { ok: true, media: buildMediaSnapshot(elements.length > 0) };
     }
 
     case "CONTENT_TOGGLE_PLAY_PAUSE": {
-      const primary = pickPrimaryMediaElement();
+      const primary = pickPrimaryMediaElement(true);
       if (!primary) {
         return { ok: false, error: "No media element found in frame." };
       }
@@ -184,13 +213,13 @@ async function handleContentRequest(request: ContentRequest): Promise<ContentRes
       } else {
         primary.pause();
       }
-      const snapshot = buildMediaSnapshot();
-      notifyBackgroundMediaState();
+      const snapshot = buildMediaSnapshot(true);
+      notifyBackgroundMediaState(true);
       return { ok: true, media: snapshot };
     }
 
     case "CONTENT_SEEK_BY": {
-      const primary = pickPrimaryMediaElement();
+      const primary = pickPrimaryMediaElement(true);
       if (!primary) {
         return { ok: false, error: "No media element found in frame." };
       }
@@ -201,13 +230,13 @@ async function handleContentRequest(request: ContentRequest): Promise<ContentRes
         target = Math.min(primary.duration, target);
       }
       primary.currentTime = target;
-      const snapshot = buildMediaSnapshot();
-      notifyBackgroundMediaState();
+      const snapshot = buildMediaSnapshot(true);
+      notifyBackgroundMediaState(true);
       return { ok: true, media: snapshot };
     }
 
     case "CONTENT_QUERY_MEDIA": {
-      return { ok: true, media: buildMediaSnapshot() };
+      return { ok: true, media: buildMediaSnapshot(false) };
     }
   }
 }
@@ -249,6 +278,10 @@ document.addEventListener(
 document.addEventListener(
   "timeupdate",
   () => {
+    const primary = pickPrimaryMediaElement(false);
+    if (!primary || primary.paused || (!hasVolumeOverride && (primary.muted || primary.volume <= 0.001))) {
+      return;
+    }
     const now = Date.now();
     if (now - lastProgressSentAt < PROGRESS_REPORT_INTERVAL_MS) {
       return;
