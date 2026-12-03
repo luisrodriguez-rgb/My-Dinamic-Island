@@ -22,6 +22,7 @@ public struct AudioApp: Identifiable, Hashable, Sendable {
     public var isMuted: Bool
     public var isTapActive: Bool
     public var permissionWarning: Bool
+    public var tapError: String?
 
     public init(
         id: String,
@@ -33,7 +34,8 @@ public struct AudioApp: Identifiable, Hashable, Sendable {
         gain: Float = GainLimits.unity,
         isMuted: Bool = false,
         isTapActive: Bool = false,
-        permissionWarning: Bool = false
+        permissionWarning: Bool = false,
+        tapError: String? = nil
     ) {
         self.id = id
         self.pid = pid
@@ -45,6 +47,7 @@ public struct AudioApp: Identifiable, Hashable, Sendable {
         self.isMuted = isMuted
         self.isTapActive = isTapActive
         self.permissionWarning = permissionWarning
+        self.tapError = tapError
     }
 }
 
