@@ -19,8 +19,15 @@ const MAX_FAVICON_DATA_URL_CHARS = 24_000;
 const FAVICON_FETCH_TIMEOUT_MS = 3500;
 
 const pipelines = new Map<number, TabAudioPipeline>();
+let sharedAudioContext: AudioContext | null = null;
+let pendingCaptureStarts = 0;
+let cachedSoftClipCurve: Float32Array<ArrayBuffer> | null = null;
+let sharedFaviconCanvas: HTMLCanvasElement | null = null;
 
-const softClipCurve: Float32Array<ArrayBuffer> = (() => {
+function getSoftClipCurve(): Float32Array<ArrayBuffer> {
+  if (cachedSoftClipCurve) {
+    return cachedSoftClipCurve;
+  }
   const buffer = new ArrayBuffer(SOFT_CLIP_CURVE_SAMPLES * Float32Array.BYTES_PER_ELEMENT);
   const curve = new Float32Array(buffer);
   const mid = (SOFT_CLIP_CURVE_SAMPLES - 1) / 2;
@@ -35,8 +42,31 @@ const softClipCurve: Float32Array<ArrayBuffer> = (() => {
       curve[i] = Math.sign(x) * Math.min(1.0, shaped);
     }
   }
+  cachedSoftClipCurve = curve;
   return curve;
-})();
+}
+
+function getSharedAudioContext(): AudioContext {
+  if (!sharedAudioContext || sharedAudioContext.state === "closed") {
+    sharedAudioContext = new AudioContext({ latencyHint: "playback" });
+  }
+  return sharedAudioContext;
+}
+
+async function closeSharedAudioContextIfIdle(): Promise<void> {
+  if (pipelines.size > 0 || pendingCaptureStarts > 0 || !sharedAudioContext) {
+    return;
+  }
+  const ctx = sharedAudioContext;
+  sharedAudioContext = null;
+  try {
+    if (ctx.state !== "closed") {
+      await ctx.close();
+    }
+  } catch {
+    // Ignore AudioContext close errors.
+  }
+}
 
 function isOffscreenRequest(message: unknown): message is OffscreenRequest {
   return (
@@ -79,13 +109,7 @@ async function releaseTabPipeline(tabId: number): Promise<void> {
     // Ignore disconnect errors on torn-down audio graph.
   }
 
-  try {
-    if (pipeline.context.state !== "closed") {
-      await pipeline.context.close();
-    }
-  } catch {
-    // Ignore AudioContext close errors.
-  }
+  await closeSharedAudioContextIfIdle();
 }
 
 async function applyGainToPipeline(pipeline: TabAudioPipeline, gain: number): Promise<void> {
@@ -96,89 +120,92 @@ async function applyGainToPipeline(pipeline: TabAudioPipeline, gain: number): Pr
 }
 
 async function captureAndSetGain(tabId: number, streamId: string, gain: number): Promise<void> {
-  await releaseTabPipeline(tabId);
-
-  const constraints = {
-    audio: {
-      mandatory: {
-        chromeMediaSource: "tab",
-        chromeMediaSourceId: streamId,
-      },
-    },
-    video: false,
-  };
-
-  const stream = await navigator.mediaDevices.getUserMedia(
-    constraints as unknown as MediaStreamConstraints
-  );
-
-  let context: AudioContext | null = null;
-  let source: MediaStreamAudioSourceNode | null = null;
-  let gainNode: GainNode | null = null;
-  let shaperNode: WaveShaperNode | null = null;
-
+  pendingCaptureStarts += 1;
   try {
-    context = new AudioContext({ latencyHint: "interactive" });
-    source = context.createMediaStreamSource(stream);
-    gainNode = context.createGain();
-    shaperNode = context.createWaveShaper();
-    shaperNode.curve = softClipCurve;
-    shaperNode.oversample = "2x";
+    await releaseTabPipeline(tabId);
 
-    // Configure initial gain synchronously before connecting destination so muted/attenuated tabs never burst.
-    gainNode.gain.setValueAtTime(gain * 0.5, context.currentTime);
-
-    source.connect(gainNode);
-    gainNode.connect(shaperNode);
-    shaperNode.connect(context.destination);
-
-    if (context.state === "suspended") {
-      await context.resume();
-    }
-
-    const pipeline: TabAudioPipeline = { context, source, gainNode, shaperNode, stream };
-    pipelines.set(tabId, pipeline);
-
-    for (const track of stream.getAudioTracks()) {
-      track.addEventListener(
-        "ended",
-        () => {
-          if (pipelines.get(tabId) !== pipeline) {
-            return;
-          }
-          void releaseTabPipeline(tabId).then(() => {
-            chrome.runtime
-              .sendMessage({
-                target: "background",
-                action: "OFFSCREEN_TAB_ENDED",
-                tabId,
-              })
-              .catch(() => {});
-          });
+    const constraints = {
+      audio: {
+        mandatory: {
+          chromeMediaSource: "tab",
+          chromeMediaSourceId: streamId,
         },
-        { once: true }
-      );
-    }
-  } catch (error) {
-    pipelines.delete(tabId);
-    for (const track of stream.getTracks()) {
+      },
+      video: false,
+    };
+
+    const stream = await navigator.mediaDevices.getUserMedia(
+      constraints as unknown as MediaStreamConstraints
+    );
+
+    let context: AudioContext | null = null;
+    let source: MediaStreamAudioSourceNode | null = null;
+    let gainNode: GainNode | null = null;
+    let shaperNode: WaveShaperNode | null = null;
+
+    try {
+      context = getSharedAudioContext();
+      source = context.createMediaStreamSource(stream);
+      gainNode = context.createGain();
+      shaperNode = context.createWaveShaper();
+      shaperNode.curve = getSoftClipCurve();
+      shaperNode.oversample = "none";
+
+      // Configure initial gain synchronously before connecting destination so muted/attenuated tabs never burst.
+      gainNode.gain.setValueAtTime(gain * 0.5, context.currentTime);
+
+      source.connect(gainNode);
+      gainNode.connect(shaperNode);
+      shaperNode.connect(context.destination);
+
+      if (context.state === "suspended") {
+        await context.resume();
+      }
+
+      const pipeline: TabAudioPipeline = { context, source, gainNode, shaperNode, stream };
+      pipelines.set(tabId, pipeline);
+
+      for (const track of stream.getAudioTracks()) {
+        track.addEventListener(
+          "ended",
+          () => {
+            if (pipelines.get(tabId) !== pipeline) {
+              return;
+            }
+            void releaseTabPipeline(tabId).then(() => {
+              chrome.runtime
+                .sendMessage({
+                  target: "background",
+                  action: "OFFSCREEN_TAB_ENDED",
+                  tabId,
+                })
+                .catch(() => {});
+            });
+          },
+          { once: true }
+        );
+      }
+    } catch (error) {
+      pipelines.delete(tabId);
+      for (const track of stream.getTracks()) {
+        try {
+          track.stop();
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
       try {
-        track.stop();
+        source?.disconnect();
+        gainNode?.disconnect();
+        shaperNode?.disconnect();
       } catch {
         // Ignore cleanup failure.
       }
+      await closeSharedAudioContextIfIdle();
+      throw error;
     }
-    try {
-      source?.disconnect();
-      gainNode?.disconnect();
-      shaperNode?.disconnect();
-    } catch {
-      // Ignore cleanup failure.
-    }
-    if (context && context.state !== "closed") {
-      await context.close().catch(() => {});
-    }
-    throw error;
+  } finally {
+    pendingCaptureStarts = Math.max(0, pendingCaptureStarts - 1);
   }
 }
 
@@ -330,9 +357,12 @@ async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null>
         return null;
       }
 
-      const canvas = document.createElement("canvas");
-      canvas.width = FAVICON_RENDER_SIZE;
-      canvas.height = FAVICON_RENDER_SIZE;
+      if (!sharedFaviconCanvas) {
+        sharedFaviconCanvas = document.createElement("canvas");
+        sharedFaviconCanvas.width = FAVICON_RENDER_SIZE;
+        sharedFaviconCanvas.height = FAVICON_RENDER_SIZE;
+      }
+      const canvas = sharedFaviconCanvas;
       const ctx = canvas.getContext("2d");
       if (!ctx) {
         return null;
@@ -359,6 +389,8 @@ async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null>
     } finally {
       if ("close" in drawable && typeof drawable.close === "function") {
         drawable.close();
+      } else if (drawable instanceof HTMLImageElement) {
+        drawable.src = "";
       }
     }
   } catch {

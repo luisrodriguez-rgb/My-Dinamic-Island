@@ -43,7 +43,7 @@ test("computeEffectiveGain zeroes gain when muted", () => {
   assert.equal(computeEffectiveGain(4.0, false), 2.0);
 });
 
-test("nextBackoffMs returns 1s, 2s, 4s, 8s capped at 15s", () => {
+test("nextBackoffMs returns 1s, 2s, 4s, 8s, 15s capped at 30s", () => {
   assert.equal(nextBackoffMs(-2), 1000);
   assert.equal(nextBackoffMs(Number.NaN), 1000);
   assert.equal(nextBackoffMs(0), 1000);
@@ -51,7 +51,8 @@ test("nextBackoffMs returns 1s, 2s, 4s, 8s capped at 15s", () => {
   assert.equal(nextBackoffMs(2), 4000);
   assert.equal(nextBackoffMs(3), 8000);
   assert.equal(nextBackoffMs(4), 15000);
-  assert.equal(nextBackoffMs(12), 15000);
+  assert.equal(nextBackoffMs(5), 30000);
+  assert.equal(nextBackoffMs(12), 30000);
 });
 
 test("shouldTrackTab tracks audible tabs and active/pending/modified records", () => {
@@ -306,6 +307,7 @@ test("detectBrowserName, isGestureRequiredError, and isCapturableTabUrl identify
   assert.equal(sanitizeFaviconUrl("data:image/svg+xml,<svg></svg>"), null);
   assert.equal(sanitizeFaviconUrl("data:image/png;base64," + "A".repeat(70000)), null);
   assert.equal(sanitizeFaviconUrl("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
+  assert.equal(sanitizeFaviconUrl("DATA:IMAGE/PNG;BASE64,iVBORw0KGgo="), "DATA:IMAGE/PNG;BASE64,iVBORw0KGgo=");
 
   assert.equal(clampMediaSeconds(1e20), 31_536_000);
   assert.equal(clampMediaSeconds(-10), null);

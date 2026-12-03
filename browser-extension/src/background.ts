@@ -34,7 +34,9 @@ import {
 const CLIENT_ID_STORAGE_KEY = "mysound_client_id";
 const TAB_RECORDS_SESSION_KEY = "mysound_tab_records";
 const KEEPALIVE_ALARM_NAME = "mysound-keepalive";
-const TABS_UPDATE_DEBOUNCE_MS = 60;
+const TABS_UPDATE_DEBOUNCE_MS = 150;
+const PERSIST_DEBOUNCE_MS = 350;
+const OFFSCREEN_IDLE_CLOSE_MS = 12_000;
 const MAX_RENDERED_FAVICONS = 100;
 const MAX_FAILED_FAVICONS = 100;
 const FAILED_FAVICON_TTL_MS = 5 * 60 * 1000;
@@ -101,9 +103,15 @@ let connectionState: ConnectionState = "disconnected";
 let serverName: string | null = null;
 let reconnectAttempt = 0;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let nextAllowedConnectAt = 0;
 let tabsUpdateTimer: ReturnType<typeof setTimeout> | null = null;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+let offscreenIdleTimer: ReturnType<typeof setTimeout> | null = null;
+let lastSentTabsJson: string | null = null;
+const lastSentTabIds = new Set<number>();
 let creatingOffscreenPromise: Promise<void> | null = null;
 let readyPromise: Promise<void> | null = null;
+let isReady = false;
 
 function isBackgroundRequest(message: unknown): message is BackgroundRequest {
   return (
@@ -139,12 +147,72 @@ function resolveBrowserName(): string {
 }
 
 async function persistTabRecords(): Promise<void> {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+    persistTimer = null;
+  }
   try {
     const entries = Array.from(tabRecords.entries());
     await chrome.storage.session.set({ [TAB_RECORDS_SESSION_KEY]: entries });
   } catch {
     // Session storage is best-effort.
   }
+}
+
+function schedulePersistTabRecords(): void {
+  if (persistTimer !== null) {
+    clearTimeout(persistTimer);
+  }
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void persistTabRecords();
+  }, PERSIST_DEBOUNCE_MS);
+}
+
+function hasAnyActiveCapture(): boolean {
+  for (const record of tabRecords.values()) {
+    if (record.captureState === "active") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function cancelOffscreenIdleClose(): void {
+  if (offscreenIdleTimer !== null) {
+    clearTimeout(offscreenIdleTimer);
+    offscreenIdleTimer = null;
+  }
+}
+
+function scheduleOffscreenIdleCheck(): void {
+  cancelOffscreenIdleClose();
+  if (pendingFaviconRenders.size > 0 || hasAnyActiveCapture()) {
+    return;
+  }
+  offscreenIdleTimer = setTimeout(() => {
+    offscreenIdleTimer = null;
+    if (pendingFaviconRenders.size > 0 || hasAnyActiveCapture()) {
+      return;
+    }
+    void (async () => {
+      try {
+        if (!(await hasOffscreenDocument())) {
+          return;
+        }
+        const check = await sendToOffscreen({
+          target: "offscreen",
+          action: "GET_CAPTURED_TABS",
+        });
+        if (check.ok && (check.capturedTabIds?.length ?? 0) > 0) {
+          return;
+        }
+        await chrome.offscreen.closeDocument();
+      } catch {
+        // Ignore close errors if already torn down.
+      }
+    })();
+  }, OFFSCREEN_IDLE_CLOSE_MS);
 }
 
 async function hasOffscreenDocument(): Promise<boolean> {
@@ -157,6 +225,7 @@ async function hasOffscreenDocument(): Promise<boolean> {
 }
 
 async function ensureOffscreenDocument(): Promise<void> {
+  cancelOffscreenIdleClose();
   if (await hasOffscreenDocument()) {
     return;
   }
@@ -226,16 +295,13 @@ async function discoverMediaFrameIds(tabId: number): Promise<number[]> {
       func: () => document.querySelectorAll("video, audio").length,
     });
     const mediaFrames: number[] = [];
-    const otherFrames: number[] = [];
     for (const entry of results) {
       if (typeof entry.frameId !== "number") continue;
       if (typeof entry.result === "number" && entry.result > 0) {
         mediaFrames.push(entry.frameId);
-      } else {
-        otherFrames.push(entry.frameId);
       }
     }
-    return mediaFrames.length > 0 ? mediaFrames : otherFrames;
+    return mediaFrames.length > 0 ? mediaFrames : [0];
   } catch {
     return [0];
   }
@@ -279,6 +345,45 @@ async function sendToFrame(
   return { ok: false, error: "Content script did not respond." };
 }
 
+function collectFrameResponses(
+  tabId: number,
+  frameIds: number[],
+  responses: ContentResponse[],
+  earlyReturnOnMedia: boolean
+): {
+  bestSuccess: Extract<ContentResponse, { ok: true }> | null;
+  anyVolumeTarget: boolean;
+  lastError: string;
+} {
+  let bestSuccess: Extract<ContentResponse, { ok: true }> | null = null;
+  let anyVolumeTarget = false;
+  let lastError = "No media element found in tab frames.";
+
+  for (let i = 0; i < frameIds.length; i += 1) {
+    const frameId = frameIds[i];
+    const res = responses[i];
+    if (res.ok) {
+      recordFrameMedia(tabId, frameId, res.media);
+      if (res.hasVolumeTarget) {
+        anyVolumeTarget = true;
+      }
+      if (res.media.hasMedia) {
+        bestSuccess = res;
+        if (earlyReturnOnMedia) {
+          break;
+        }
+      } else if (res.hasVolumeTarget && !bestSuccess?.media.hasMedia) {
+        bestSuccess = res;
+      } else if (!bestSuccess) {
+        bestSuccess = res;
+      }
+    } else {
+      lastError = res.error;
+    }
+  }
+  return { bestSuccess, anyVolumeTarget, lastError };
+}
+
 /**
  * Sends a content request accurately to the frame(s) hosting `<video>`/`<audio>` elements.
  */
@@ -302,41 +407,58 @@ async function sendToTabContent(
     }
   }
 
+  if (broadcastAllFrames) {
+    const knownFrameIds = Array.from(tabFrameInfo.get(tabId)?.keys() ?? []);
+    const targetFrames = knownFrameIds.length > 0 ? knownFrameIds : [0];
+    const targetResponses = await Promise.all(
+      targetFrames.map((frameId) => sendToFrame(tabId, frameId, request, true))
+    );
+    const fastSummary = collectFrameResponses(tabId, targetFrames, targetResponses, false);
+    if (
+      fastSummary.bestSuccess &&
+      (fastSummary.bestSuccess.media.hasMedia || fastSummary.anyVolumeTarget)
+    ) {
+      return fastSummary.anyVolumeTarget
+        ? { ...fastSummary.bestSuccess, hasVolumeTarget: true }
+        : fastSummary.bestSuccess;
+    }
+  }
+
   const candidateFrames = await discoverMediaFrameIds(tabId);
   if (candidateFrames.length === 0) {
     return { ok: false, error: "No accessible frames in tab." };
   }
 
-  let bestSuccess: Extract<ContentResponse, { ok: true }> | null = null;
-  let anyVolumeTarget = false;
-  let lastError = "No media element found in tab frames.";
+  if (broadcastAllFrames) {
+    const parallelResponses = await Promise.all(
+      candidateFrames.map((frameId) => sendToFrame(tabId, frameId, request, true))
+    );
+    const summary = collectFrameResponses(tabId, candidateFrames, parallelResponses, false);
+    if (summary.bestSuccess) {
+      return summary.anyVolumeTarget
+        ? { ...summary.bestSuccess, hasVolumeTarget: true }
+        : summary.bestSuccess;
+    }
+    return { ok: false, error: summary.lastError };
+  }
 
+  const sequentialResponses: ContentResponse[] = [];
+  const probedFrames: number[] = [];
   for (const frameId of candidateFrames) {
     const res = await sendToFrame(tabId, frameId, request, true);
-    if (res.ok) {
-      recordFrameMedia(tabId, frameId, res.media);
-      if (res.hasVolumeTarget) {
-        anyVolumeTarget = true;
-      }
-      if (res.media.hasMedia) {
-        bestSuccess = res;
-        if (!broadcastAllFrames) {
-          return res;
-        }
-      } else if (res.hasVolumeTarget && !bestSuccess?.media.hasMedia) {
-        bestSuccess = res;
-      } else if (!bestSuccess) {
-        bestSuccess = res;
-      }
-    } else {
-      lastError = res.error;
+    sequentialResponses.push(res);
+    probedFrames.push(frameId);
+    if (res.ok && res.media.hasMedia) {
+      break;
     }
   }
-
-  if (bestSuccess) {
-    return anyVolumeTarget ? { ...bestSuccess, hasVolumeTarget: true } : bestSuccess;
+  const summary = collectFrameResponses(tabId, probedFrames, sequentialResponses, true);
+  if (summary.bestSuccess) {
+    return summary.anyVolumeTarget
+      ? { ...summary.bestSuccess, hasVolumeTarget: true }
+      : summary.bestSuccess;
   }
-  return { ok: false, error: lastError };
+  return { ok: false, error: summary.lastError };
 }
 
 function getTabMediaStreamId(tabId: number): Promise<string> {
@@ -461,7 +583,7 @@ function isFaviconRecentlyFailed(url: string): boolean {
 }
 
 function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
-  const candidates: string[] = [];
+  const candidates = new Set<string>();
   for (const tab of tabs) {
     if (typeof tab.id !== "number") continue;
     const record = tabRecords.get(tab.id);
@@ -470,15 +592,22 @@ function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
     for (const raw of [tab.favIconUrl, record?.artworkUrl]) {
       if (typeof raw !== "string") continue;
       const trimmed = raw.trim();
-      const safe = sanitizeFaviconUrl(trimmed);
       if (
-        safe &&
-        safe.toLowerCase().startsWith("https://") &&
-        !renderedFavicons.has(trimmed) &&
-        !isFaviconRecentlyFailed(trimmed) &&
-        !pendingFaviconRenders.has(trimmed)
+        trimmed.length === 0 ||
+        candidates.has(trimmed) ||
+        renderedFavicons.has(trimmed) ||
+        isFaviconRecentlyFailed(trimmed) ||
+        pendingFaviconRenders.has(trimmed)
       ) {
-        candidates.push(trimmed);
+        continue;
+      }
+      const headLower = trimmed.slice(0, 8).toLowerCase();
+      if (!headLower.startsWith("https://")) {
+        continue;
+      }
+      const safe = sanitizeFaviconUrl(trimmed);
+      if (safe) {
+        candidates.add(trimmed);
       }
     }
   }
@@ -503,6 +632,7 @@ function queueFaviconRenders(tabs: readonly chrome.tabs.Tab[]): void {
         recordFailedFavicon(url);
       } finally {
         pendingFaviconRenders.delete(url);
+        scheduleOffscreenIdleCheck();
       }
     })();
   }
@@ -538,7 +668,7 @@ function queueMediaProbes(tabs: readonly chrome.tabs.Tab[]): void {
         if (res.ok) {
           const rec = getOrCreateRecord(tabId, initialMuted);
           if (mergeMediaSnapshot(rec, res.media)) {
-            await persistTabRecords();
+            schedulePersistTabRecords();
           }
           scheduleTabsUpdate();
         }
@@ -549,7 +679,7 @@ function queueMediaProbes(tabs: readonly chrome.tabs.Tab[]): void {
   }
 }
 
-async function sendTabsUpdate(): Promise<void> {
+async function sendTabsUpdate(force = false): Promise<void> {
   await ensureReady();
   if (!ws || ws.readyState !== WebSocket.OPEN) {
     return;
@@ -558,20 +688,34 @@ async function sendTabsUpdate(): Promise<void> {
   queueFaviconRenders(tabs);
   queueMediaProbes(tabs);
   const wireTabs = mergeWireTabs(tabs, tabRecords, renderedFavicons);
-  sendClientMessage({
+  const payload: ClientMessage = {
     type: "tabsUpdate",
     clientId,
     tabs: wireTabs,
-  });
+  };
+  const serialized = JSON.stringify(payload);
+  if (!force && serialized === lastSentTabsJson) {
+    return;
+  }
+  lastSentTabsJson = serialized;
+  lastSentTabIds.clear();
+  for (const wt of wireTabs) {
+    lastSentTabIds.add(wt.tabId);
+  }
+  try {
+    ws.send(serialized);
+  } catch {
+    // Socket error/close handler will manage reconnection.
+  }
 }
 
 function scheduleTabsUpdate(): void {
   if (tabsUpdateTimer !== null) {
-    return;
+    clearTimeout(tabsUpdateTimer);
   }
   tabsUpdateTimer = setTimeout(() => {
     tabsUpdateTimer = null;
-    void sendTabsUpdate();
+    void sendTabsUpdate(false);
   }, TABS_UPDATE_DEBOUNCE_MS);
 }
 
@@ -643,7 +787,7 @@ async function applySingleVolumeUpdate(
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) {
       tabRecords.delete(tabId);
-      await persistTabRecords();
+      schedulePersistTabRecords();
       return;
     }
 
@@ -661,11 +805,12 @@ async function applySingleVolumeUpdate(
 
       if (response.ok) {
         record.errorMessage = null;
-        await persistTabRecords();
+        schedulePersistTabRecords();
         sendTabState(tabId, record);
         return;
       }
       record.captureState = "idle";
+      scheduleOffscreenIdleCheck();
     }
 
     // 2. For 0%–100% range, prefer 0-click direct <video>/<audio> control via content.ts across media frames.
@@ -686,7 +831,7 @@ async function applySingleVolumeUpdate(
         record.captureState = "idle";
         record.errorMessage = null;
         await clearTabBadge(tabId);
-        await persistTabRecords();
+        schedulePersistTabRecords();
         sendTabState(tabId, record);
         scheduleTabsUpdate();
         return;
@@ -696,7 +841,7 @@ async function applySingleVolumeUpdate(
         record.captureState = "idle";
         record.errorMessage = null;
         await clearTabBadge(tabId);
-        await persistTabRecords();
+        schedulePersistTabRecords();
         sendTabState(tabId, record);
         return;
       }
@@ -704,7 +849,7 @@ async function applySingleVolumeUpdate(
 
     // 3. Boost > 100% (or non-HTML5 WebAudio fallback) requires tabCapture.
     if (record.captureState === "needsActivation") {
-      await persistTabRecords();
+      schedulePersistTabRecords();
       sendTabState(tabId, record);
       return;
     }
@@ -715,7 +860,7 @@ async function applySingleVolumeUpdate(
       await applyCaptureFailure(tabId, record, error);
     }
 
-    await persistTabRecords();
+    schedulePersistTabRecords();
     sendTabState(tabId, record);
   });
 }
@@ -744,7 +889,7 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) {
       tabRecords.delete(tabId);
-      await persistTabRecords();
+      schedulePersistTabRecords();
       return;
     }
 
@@ -760,6 +905,7 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
       });
       if (!response.ok) {
         record.captureState = "idle";
+        scheduleOffscreenIdleCheck();
         await setChromeTabMutedSuppressed(tabId, muted);
       }
     } else {
@@ -776,7 +922,7 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
       await setChromeTabMutedSuppressed(tabId, muted);
     }
 
-    await persistTabRecords();
+    schedulePersistTabRecords();
     sendTabState(tabId, record);
   });
 }
@@ -803,17 +949,19 @@ async function handleResetTab(tabId: number): Promise<void> {
       );
       await setChromeTabMutedSuppressed(tabId, false);
     }
-    if (await hasOffscreenDocument()) {
+    const hadActiveCapture = tabRecords.get(tabId)?.captureState === "active";
+    tabRecords.delete(tabId);
+    if (hadActiveCapture && (await hasOffscreenDocument())) {
       await sendToOffscreen({
         target: "offscreen",
         action: "RELEASE_TAB",
         tabId,
       });
+      scheduleOffscreenIdleCheck();
     }
     await clearTabBadge(tabId);
 
-    tabRecords.delete(tabId);
-    await persistTabRecords();
+    schedulePersistTabRecords();
     sendTabState(tabId, resetRecord);
     scheduleTabsUpdate();
   });
@@ -833,7 +981,7 @@ async function handleTogglePlayPause(tabId: number): Promise<void> {
     if (res.ok) {
       mergeMediaSnapshot(record, res.media);
       record.pausedByUser = !res.media.isPlaying;
-      await persistTabRecords();
+      schedulePersistTabRecords();
     }
     // Always broadcast authoritative state (reverts optimistic flip if frame/autoplay failed).
     scheduleTabsUpdate();
@@ -853,7 +1001,7 @@ async function handleSeekBy(tabId: number, deltaSeconds: number): Promise<void> 
     );
     if (res.ok) {
       mergeMediaSnapshot(record, res.media);
-      await persistTabRecords();
+      schedulePersistTabRecords();
       scheduleTabsUpdate();
     }
   });
@@ -884,7 +1032,7 @@ async function handleActivateTab(tabId: number): Promise<{
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) {
       tabRecords.delete(tabId);
-      await persistTabRecords();
+      schedulePersistTabRecords();
       finalRecord = {
         gain: GAIN_UNITY,
         muted: false,
@@ -914,6 +1062,7 @@ async function handleActivateTab(tabId: number): Promise<{
         }
       }
       record.captureState = "idle";
+      scheduleOffscreenIdleCheck();
     }
 
     try {
@@ -924,7 +1073,7 @@ async function handleActivateTab(tabId: number): Promise<{
       ok = false;
     }
 
-    await persistTabRecords();
+    schedulePersistTabRecords();
     sendTabState(tabId, record);
     scheduleTabsUpdate();
     finalRecord = { ...record };
@@ -952,7 +1101,7 @@ async function handleServerMessage(message: ServerMessage): Promise<void> {
     }
 
     case "requestSync": {
-      await sendTabsUpdate();
+      await sendTabsUpdate(true);
       return;
     }
 
@@ -994,6 +1143,7 @@ function scheduleReconnect(): void {
   }
   const delayMs = nextBackoffMs(reconnectAttempt);
   reconnectAttempt += 1;
+  nextAllowedConnectAt = Date.now() + delayMs;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     void connectWebSocket();
@@ -1032,6 +1182,8 @@ async function connectWebSocket(): Promise<void> {
       return;
     }
     reconnectAttempt = 0;
+    nextAllowedConnectAt = 0;
+    lastSentTabsJson = null;
     connectionState = "connected";
     sendClientMessage({
       type: "hello",
@@ -1039,7 +1191,7 @@ async function connectWebSocket(): Promise<void> {
       clientId,
       browserName,
     });
-    void sendTabsUpdate();
+    void sendTabsUpdate(true);
   });
 
   socket.addEventListener("message", (event) => {
@@ -1062,6 +1214,7 @@ async function connectWebSocket(): Promise<void> {
       return;
     }
     ws = null;
+    lastSentTabsJson = null;
     connectionState = "disconnected";
     serverName = null;
     scheduleReconnect();
@@ -1070,8 +1223,13 @@ async function connectWebSocket(): Promise<void> {
 
 async function buildPopupStatus(activeTabId: number | null): Promise<PopupStatusResponse> {
   await ensureReady();
-  const tabs = await chrome.tabs.query({});
-  const audibleCount = tabs.filter((tab) => tab.audible === true).length;
+  const [audibleTabs, activeTabLookup] = await Promise.all([
+    chrome.tabs.query({ audible: true }),
+    typeof activeTabId === "number"
+      ? chrome.tabs.get(activeTabId).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+  const audibleCount = audibleTabs.length;
 
   let capturedCount = 0;
   for (const record of tabRecords.values()) {
@@ -1081,25 +1239,23 @@ async function buildPopupStatus(activeTabId: number | null): Promise<PopupStatus
   }
 
   let activeTab: PopupTabStatus | null = null;
-  if (typeof activeTabId === "number") {
-    const tab = tabs.find((candidate) => candidate.id === activeTabId) ?? null;
-    if (tab && typeof tab.id === "number") {
-      const record = tabRecords.get(tab.id);
-      activeTab = {
-        tabId: tab.id,
-        title:
-          typeof tab.title === "string" && tab.title.trim().length > 0
-            ? tab.title
-            : tab.url ?? `Tab ${tab.id}`,
-        url: tab.url ?? null,
-        audible: tab.audible === true,
-        gain: clampGain(record?.gain ?? GAIN_UNITY),
-        muted: record?.muted ?? tab.mutedInfo?.muted === true,
-        captureState: record?.captureState ?? "idle",
-        errorMessage: record?.errorMessage ?? null,
-        capturable: isCapturableTabUrl(tab.url),
-      };
-    }
+  if (activeTabLookup && typeof activeTabLookup.id === "number") {
+    const tab = activeTabLookup;
+    const record = tabRecords.get(tab.id!);
+    activeTab = {
+      tabId: tab.id!,
+      title:
+        typeof tab.title === "string" && tab.title.trim().length > 0
+          ? tab.title
+          : tab.url ?? `Tab ${tab.id}`,
+      url: tab.url ?? null,
+      audible: tab.audible === true,
+      gain: clampGain(record?.gain ?? GAIN_UNITY),
+      muted: record?.muted ?? tab.mutedInfo?.muted === true,
+      captureState: record?.captureState ?? "idle",
+      errorMessage: record?.errorMessage ?? null,
+      capturable: isCapturableTabUrl(tab.url),
+    };
   }
 
   return {
@@ -1187,7 +1343,11 @@ async function reconcileStateOnStartup(): Promise<void> {
     rec.errorMessage = null;
   }
 
+  isReady = true;
   await persistTabRecords();
+  if (offscreenAlive && activeSet.size === 0) {
+    scheduleOffscreenIdleCheck();
+  }
 }
 
 function ensureReady(): Promise<void> {
@@ -1199,10 +1359,7 @@ function ensureReady(): Promise<void> {
 
 async function ensureKeepaliveAlarm(): Promise<void> {
   try {
-    const existing = await chrome.alarms.get(KEEPALIVE_ALARM_NAME);
-    if (!existing) {
-      await chrome.alarms.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 0.5 });
-    }
+    await chrome.alarms.create(KEEPALIVE_ALARM_NAME, { periodInMinutes: 1.0 });
   } catch {
     // Ignore alarm registration failures in restricted environments.
   }
@@ -1231,8 +1388,43 @@ async function handleTabUpdated(
   await ensureReady();
 
   await enqueueTabOperation(tabId, async () => {
-    const liveTab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab.audible && changeInfo.audible !== true && !tabRecords.has(tabId) && !lastSentTabIds.has(tabId)) {
+      return;
+    }
+
+    const needsFreshTab =
+      changeInfo.url !== undefined ||
+      changeInfo.status === "complete" ||
+      changeInfo.audible !== undefined ||
+      changeInfo.mutedInfo !== undefined;
+
+    const liveTab = needsFreshTab
+      ? await chrome.tabs.get(tabId).catch(() => null)
+      : tab;
     if (!liveTab) return;
+
+    if (changeInfo.url !== undefined) {
+      tabFrameInfo.delete(tabId);
+      const existingOnNav = tabRecords.get(tabId);
+      if (existingOnNav) {
+        existingOnNav.hasMedia = false;
+        existingOnNav.isPlaying = false;
+        existingOnNav.pausedByUser = false;
+        existingOnNav.currentTime = null;
+        existingOnNav.duration = null;
+        existingOnNav.mediaTitle = null;
+        existingOnNav.mediaArtist = null;
+        existingOnNav.artworkUrl = null;
+        const hasAudioOverride =
+          existingOnNav.captureState !== "idle" ||
+          existingOnNav.muted ||
+          Math.abs(existingOnNav.gain - GAIN_UNITY) > 0.0005;
+        if (!hasAudioOverride && !liveTab.audible) {
+          tabRecords.delete(tabId);
+        }
+        schedulePersistTabRecords();
+      }
+    }
 
     if (changeInfo.mutedInfo?.muted !== undefined && tabRecords.has(tabId)) {
       const reason = changeInfo.mutedInfo.reason;
@@ -1248,7 +1440,7 @@ async function handleTabUpdated(
               gain: computeEffectiveGain(record.gain, record.muted),
             });
           }
-          await persistTabRecords();
+          schedulePersistTabRecords();
           sendTabState(tabId, record);
         }
       }
@@ -1274,29 +1466,39 @@ async function handleTabUpdated(
           liveTab.url
         );
         if (reapplied.ok && mergeMediaSnapshot(record, reapplied.media)) {
-          await persistTabRecords();
+          schedulePersistTabRecords();
           scheduleTabsUpdate();
         }
       }
     }
 
-    if (changeInfo.audible === true && liveTab.url && isCapturableTabUrl(liveTab.url)) {
-      const res = await sendToTabContent(
-        tabId,
-        { target: "content", action: "CONTENT_QUERY_MEDIA" },
-        liveTab.url
-      );
-      if (res.ok) {
-        const rec = getOrCreateRecord(tabId, liveTab.mutedInfo?.muted === true);
-        if (mergeMediaSnapshot(rec, res.media)) {
-          await persistTabRecords();
+    if (
+      changeInfo.audible === true &&
+      liveTab.url &&
+      isCapturableTabUrl(liveTab.url) &&
+      !pendingMediaProbes.has(tabId)
+    ) {
+      pendingMediaProbes.add(tabId);
+      try {
+        const res = await sendToTabContent(
+          tabId,
+          { target: "content", action: "CONTENT_QUERY_MEDIA" },
+          liveTab.url
+        );
+        if (res.ok) {
+          const rec = getOrCreateRecord(tabId, liveTab.mutedInfo?.muted === true);
+          if (mergeMediaSnapshot(rec, res.media)) {
+            schedulePersistTabRecords();
+          }
+          scheduleTabsUpdate();
         }
-        scheduleTabsUpdate();
+      } finally {
+        pendingMediaProbes.delete(tabId);
       }
     }
   });
 
-  if (tab.audible || tabRecords.has(tabId)) {
+  if (tab.audible || changeInfo.audible !== undefined || tabRecords.has(tabId) || lastSentTabIds.has(tabId)) {
     scheduleTabsUpdate();
   }
 }
@@ -1306,21 +1508,27 @@ async function handleTabRemoved(tabId: number): Promise<void> {
   bumpTabGeneration(tabId);
   tabFrameInfo.delete(tabId);
   suppressMuteTokens.delete(tabId);
+  pendingMediaProbes.delete(tabId);
   await ensureReady();
 
   await enqueueTabOperation(tabId, async () => {
+    const prev = tabRecords.get(tabId);
     const hadRecord = tabRecords.delete(tabId);
+    const wasBroadcasted = lastSentTabIds.delete(tabId);
     if (hadRecord) {
-      await persistTabRecords();
+      schedulePersistTabRecords();
     }
-    if (await hasOffscreenDocument()) {
+    if (prev?.captureState === "active" && (await hasOffscreenDocument())) {
       await sendToOffscreen({
         target: "offscreen",
         action: "RELEASE_TAB",
         tabId,
       });
+      scheduleOffscreenIdleCheck();
     }
-    scheduleTabsUpdate();
+    if (hadRecord || wasBroadcasted) {
+      scheduleTabsUpdate();
+    }
   });
 }
 
@@ -1338,7 +1546,11 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== KEEPALIVE_ALARM_NAME) {
     return;
   }
-  if (!ws || ws.readyState === WebSocket.CLOSED) {
+  if (
+    (!ws || ws.readyState === WebSocket.CLOSED) &&
+    reconnectTimer === null &&
+    Date.now() >= nextAllowedConnectAt
+  ) {
     void connectWebSocket();
   }
 });
@@ -1355,15 +1567,20 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!relevantChange) {
     return;
   }
+  if (
+    isReady &&
+    !tab.audible &&
+    changeInfo.audible !== true &&
+    !tabRecords.has(tabId) &&
+    !lastSentTabIds.has(tabId)
+  ) {
+    return;
+  }
   void handleTabUpdated(tabId, changeInfo, tab);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   void handleTabRemoved(tabId);
-});
-
-chrome.tabs.onActivated.addListener(() => {
-  scheduleTabsUpdate();
 });
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -1437,7 +1654,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             }
             record.captureState = "idle";
             record.errorMessage = null;
-            await persistTabRecords();
+            schedulePersistTabRecords();
+            scheduleOffscreenIdleCheck();
             sendTabState(message.tabId, record);
             scheduleTabsUpdate();
           })
@@ -1473,7 +1691,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             const record = getOrCreateRecord(senderTabId, liveTab.mutedInfo?.muted === true);
             const structuralChanged = mergeMediaSnapshot(record, message.media);
             if (structuralChanged) {
-              await persistTabRecords();
+              schedulePersistTabRecords();
             }
             scheduleTabsUpdate();
           })

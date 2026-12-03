@@ -37,7 +37,7 @@ export interface TabSnapshotInput {
 
 export const MAX_MEDIA_SECONDS = 31_536_000; // 365 days
 
-const BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 15000] as const;
+const BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 15000, 30000] as const;
 const GAIN_EPSILON = 0.0005;
 const MAX_HTTPS_FAVICON_CHARS = 2048;
 const MAX_DATA_FAVICON_CHARS = 65536;
@@ -241,14 +241,14 @@ export function sanitizeFaviconUrl(raw?: string | null): string | null {
   if (trimmed.length === 0) {
     return null;
   }
-  const lower = trimmed.toLowerCase();
-  if (lower.startsWith("data:")) {
+  const headLower = trimmed.slice(0, 40).toLowerCase();
+  if (headLower.startsWith("data:")) {
     if (trimmed.length > MAX_DATA_FAVICON_CHARS) {
       return null;
     }
-    return ALLOWED_DATA_IMAGE_PREFIXES.some((prefix) => lower.startsWith(prefix)) ? trimmed : null;
+    return ALLOWED_DATA_IMAGE_PREFIXES.some((prefix) => headLower.startsWith(prefix)) ? trimmed : null;
   }
-  if (!lower.startsWith("https://") || !isPublicHttpsUrl(trimmed)) {
+  if (!headLower.startsWith("https://") || !isPublicHttpsUrl(trimmed)) {
     return null;
   }
   try {
@@ -296,7 +296,7 @@ export function computeEffectiveGain(gain: number, muted: boolean): number {
 }
 
 /**
- * Exponential reconnect backoff sequence: 1s, 2s, 4s, 8s, capped at 15s.
+ * Exponential reconnect backoff sequence: 1s, 2s, 4s, 8s, 15s, capped at 30s.
  */
 export function nextBackoffMs(attempt: number): number {
   if (!Number.isFinite(attempt) || attempt <= 0) {
@@ -354,11 +354,11 @@ export function mergeWireTabs(
 
     const rawFavicon = typeof tab.favIconUrl === "string" ? tab.favIconUrl.trim() : "";
     const cachedFavicon = rawFavicon ? renderedFavicons?.get(rawFavicon) : undefined;
-    const favIconUrl = sanitizeFaviconUrl(cachedFavicon ?? tab.favIconUrl);
+    const favIconUrl = cachedFavicon ?? sanitizeFaviconUrl(tab.favIconUrl);
 
     const rawArtwork = typeof state?.artworkUrl === "string" ? state.artworkUrl.trim() : "";
     const cachedArtwork = rawArtwork ? renderedFavicons?.get(rawArtwork) : undefined;
-    const artworkUrl = sanitizeFaviconUrl(cachedArtwork ?? state?.artworkUrl);
+    const artworkUrl = cachedArtwork ?? sanitizeFaviconUrl(state?.artworkUrl);
 
     result.push({
       tabId: tab.id,
