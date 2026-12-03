@@ -11,6 +11,13 @@ public struct WireTab: Codable, Equatable, Sendable {
     public let muted: Bool
     public let captureState: TabCaptureState
     public let errorMessage: String?
+    public let isPlaying: Bool?
+    public let hasMedia: Bool?
+    public let currentTime: Double?
+    public let duration: Double?
+    public let mediaTitle: String?
+    public let mediaArtist: String?
+    public let artworkUrl: String?
 
     public init(
         tabId: Int,
@@ -22,7 +29,14 @@ public struct WireTab: Codable, Equatable, Sendable {
         gain: Float = GainLimits.unity,
         muted: Bool = false,
         captureState: TabCaptureState = .idle,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        isPlaying: Bool? = nil,
+        hasMedia: Bool? = nil,
+        currentTime: Double? = nil,
+        duration: Double? = nil,
+        mediaTitle: String? = nil,
+        mediaArtist: String? = nil,
+        artworkUrl: String? = nil
     ) {
         self.tabId = tabId
         self.windowId = windowId
@@ -34,6 +48,13 @@ public struct WireTab: Codable, Equatable, Sendable {
         self.muted = muted
         self.captureState = captureState
         self.errorMessage = errorMessage
+        self.isPlaying = isPlaying
+        self.hasMedia = hasMedia
+        self.currentTime = currentTime
+        self.duration = duration
+        self.mediaTitle = mediaTitle
+        self.mediaArtist = mediaArtist
+        self.artworkUrl = artworkUrl
     }
 
     public func toBrowserTab(clientId: String, browserName: String) -> BrowserTab {
@@ -49,7 +70,14 @@ public struct WireTab: Codable, Equatable, Sendable {
             gain: gain,
             isMuted: muted,
             captureState: captureState,
-            errorMessage: errorMessage
+            errorMessage: errorMessage,
+            isPlaying: isPlaying,
+            hasMedia: hasMedia,
+            currentTime: currentTime,
+            duration: duration,
+            mediaTitle: mediaTitle,
+            mediaArtist: mediaArtist,
+            artworkUrl: artworkUrl
         )
     }
 }
@@ -162,8 +190,16 @@ public enum ServerMessage: Equatable, Sendable {
     case setVolume(tabId: Int, gain: Float)
     case setMute(tabId: Int, muted: Bool)
     case resetTab(tabId: Int)
+    case togglePlayPause(tabId: Int)
+    case seekBy(tabId: Int, deltaSeconds: Double)
+    case focusTab(tabId: Int)
     case requestSync
     case ping(timestamp: Int64)
+
+    public static func clampedSeekDelta(_ value: Double) -> Double {
+        guard value.isFinite else { return 0 }
+        return min(300.0, max(-300.0, value))
+    }
 }
 
 extension ServerMessage: Codable {
@@ -175,6 +211,7 @@ extension ServerMessage: Codable {
         case tabId
         case gain
         case muted
+        case deltaSeconds
         case timestamp
     }
 
@@ -183,6 +220,9 @@ extension ServerMessage: Codable {
         case setVolume
         case setMute
         case resetTab
+        case togglePlayPause
+        case seekBy
+        case focusTab
         case requestSync
         case ping
     }
@@ -216,6 +256,19 @@ extension ServerMessage: Codable {
             let tabId = try container.decode(Int.self, forKey: .tabId)
             self = .resetTab(tabId: tabId)
 
+        case .togglePlayPause:
+            let tabId = try container.decode(Int.self, forKey: .tabId)
+            self = .togglePlayPause(tabId: tabId)
+
+        case .seekBy:
+            let tabId = try container.decode(Int.self, forKey: .tabId)
+            let delta = try container.decode(Double.self, forKey: .deltaSeconds)
+            self = .seekBy(tabId: tabId, deltaSeconds: Self.clampedSeekDelta(delta))
+
+        case .focusTab:
+            let tabId = try container.decode(Int.self, forKey: .tabId)
+            self = .focusTab(tabId: tabId)
+
         case .requestSync:
             self = .requestSync
 
@@ -245,6 +298,19 @@ extension ServerMessage: Codable {
 
         case let .resetTab(tabId):
             try container.encode(ActionKind.resetTab, forKey: .action)
+            try container.encode(tabId, forKey: .tabId)
+
+        case let .togglePlayPause(tabId):
+            try container.encode(ActionKind.togglePlayPause, forKey: .action)
+            try container.encode(tabId, forKey: .tabId)
+
+        case let .seekBy(tabId, deltaSeconds):
+            try container.encode(ActionKind.seekBy, forKey: .action)
+            try container.encode(tabId, forKey: .tabId)
+            try container.encode(Self.clampedSeekDelta(deltaSeconds), forKey: .deltaSeconds)
+
+        case let .focusTab(tabId):
+            try container.encode(ActionKind.focusTab, forKey: .action)
             try container.encode(tabId, forKey: .tabId)
 
         case .requestSync:

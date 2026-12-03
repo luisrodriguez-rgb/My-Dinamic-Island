@@ -72,6 +72,13 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
     public var isMuted: Bool
     public var captureState: TabCaptureState
     public var errorMessage: String?
+    public var isPlaying: Bool?
+    public var hasMedia: Bool?
+    public var currentTime: Double?
+    public var duration: Double?
+    public var mediaTitle: String?
+    public var mediaArtist: String?
+    public var artworkUrl: String?
 
     public init(
         clientId: String,
@@ -85,7 +92,14 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         gain: Float = GainLimits.unity,
         isMuted: Bool = false,
         captureState: TabCaptureState = .idle,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        isPlaying: Bool? = nil,
+        hasMedia: Bool? = nil,
+        currentTime: Double? = nil,
+        duration: Double? = nil,
+        mediaTitle: String? = nil,
+        mediaArtist: String? = nil,
+        artworkUrl: String? = nil
     ) {
         self.id = "\(clientId):\(tabId)"
         self.clientId = clientId
@@ -100,6 +114,24 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         self.isMuted = isMuted
         self.captureState = captureState
         self.errorMessage = errorMessage
+        self.isPlaying = isPlaying
+        self.hasMedia = hasMedia
+        self.currentTime = currentTime
+        self.duration = duration
+        self.mediaTitle = mediaTitle
+        self.mediaArtist = mediaArtist
+        self.artworkUrl = artworkUrl
+    }
+
+    /// Clean hostname without leading `www.` extracted from `url` for compact UI subtitles.
+    public var displayDomain: String? {
+        guard let raw = url,
+              let components = URLComponents(string: raw),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
 }
 

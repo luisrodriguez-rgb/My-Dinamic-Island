@@ -79,6 +79,9 @@ struct ProtocolMessagesTests {
         let otherMessages: [ServerMessage] = [
             .setMute(tabId: 77, muted: true),
             .resetTab(tabId: 77),
+            .togglePlayPause(tabId: 77),
+            .seekBy(tabId: 77, deltaSeconds: -10.0),
+            .focusTab(tabId: 77),
             .requestSync,
             .ping(timestamp: 1_700_000_123)
         ]
@@ -86,5 +89,23 @@ struct ProtocolMessagesTests {
             let d = try encoder.encode(msg)
             #expect(try decoder.decode(ServerMessage.self, from: d) == msg)
         }
+
+        let clampedSeek = try decoder.decode(
+            ServerMessage.self,
+            from: encoder.encode(ServerMessage.seekBy(tabId: 77, deltaSeconds: 9999))
+        )
+        #expect(clampedSeek == .seekBy(tabId: 77, deltaSeconds: 300.0))
+
+        let tab = BrowserTab(
+            clientId: "c1",
+            browserName: "Chrome",
+            tabId: 5,
+            title: "Meet",
+            url: "https://www.youtube.com/watch?v=1",
+            audible: true,
+            isPlaying: true,
+            hasMedia: true
+        )
+        #expect(tab.displayDomain == "youtube.com")
     }
 }
