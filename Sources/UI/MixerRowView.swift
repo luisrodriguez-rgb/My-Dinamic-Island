@@ -129,10 +129,15 @@ struct MixerRowView: View {
         let badge: MixerRowBadge?
         switch tab.captureState {
         case .needsActivation:
+            let isSafari = tab.browserName == "Safari"
             badge = MixerRowBadge(
-                text: "Boost >100%: clic en extensión",
+                text: isSafari ? "Boost >100%: clic en pestaña" : "Boost >100%: clic en extensión",
                 style: .warning,
-                helpText: tab.errorMessage ?? "Haz clic en el icono de My-Sound en \(tab.browserName) para activar Boost >100%."
+                helpText: tab.errorMessage ?? (
+                    isSafari
+                        ? "Haz clic brevemente dentro de la pestaña de Safari para habilitar Boost >100%."
+                        : "Haz clic en el icono de My-Sound en \(tab.browserName) para activar Boost >100%."
+                )
             )
         case .error:
             badge = MixerRowBadge(
