@@ -11,6 +11,7 @@ struct VolumeSliderView: View {
     let onChange: (Float) -> Void
 
     @State private var scrollBaseValue: Float
+    @State private var lastInteractionAt: Date = .distantPast
 
     private let trackHeight: CGFloat = 6
     private let thumbDiameter: CGFloat = 14
@@ -89,6 +90,7 @@ struct VolumeSliderView: View {
                         if detentRange.contains(gain) {
                             gain = GainLimits.unity
                         }
+                        lastInteractionAt = Date()
                         scrollBaseValue = gain
                         onChange(gain)
                     }
@@ -96,12 +98,14 @@ struct VolumeSliderView: View {
             .simultaneousGesture(
                 TapGesture(count: 2)
                     .onEnded {
+                        lastInteractionAt = Date()
                         scrollBaseValue = GainLimits.unity
                         onChange(GainLimits.unity)
                     }
             )
             .overlay {
                 ScrollWheelCaptureView { delta in
+                    lastInteractionAt = Date()
                     let next = GainLimits.clamp(scrollBaseValue + delta)
                     scrollBaseValue = next
                     onChange(next)
@@ -110,7 +114,9 @@ struct VolumeSliderView: View {
         }
         .frame(height: 22)
         .onChange(of: value) { _, newValue in
-            scrollBaseValue = GainLimits.clamp(newValue)
+            if Date().timeIntervalSince(lastInteractionAt) > 0.35 {
+                scrollBaseValue = GainLimits.clamp(newValue)
+            }
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
