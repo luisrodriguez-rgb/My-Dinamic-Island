@@ -436,7 +436,11 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             }
             var nextTabs: [BrowserTab] = []
             var nextLocations: [Int: TabLocation] = [:]
+            var seenTabIDs = Set<Int>()
             for wire in rawTabs {
+                guard seenTabIDs.insert(wire.tabId).inserted else {
+                    continue
+                }
                 let captureState = TabCaptureState(rawValue: wire.captureState) ?? .idle
                 let browserTab = BrowserTab(
                     clientId: Self.clientId,
@@ -491,7 +495,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         let nextStatus = SafariBridgeStatus.connected(tabCount: rawTabs.count)
 
         lock.lock()
-        let previousById = Dictionary(uniqueKeysWithValues: cachedTabs.map { ($0.tabId, $0) })
+        let previousById = Dictionary(cachedTabs.map { ($0.tabId, $0) }, uniquingKeysWith: { latest, _ in latest })
         let mergedTabs: [BrowserTab] = rawTabs.map { incoming in
             var tab = incoming
             let hasPendingVolume = pendingVolumeByTab[tab.tabId] != nil
@@ -843,11 +847,14 @@ var PAGE_COMMAND_FN = function(cmd) {
 
         var sourceEls = el.querySelectorAll("source");
         if (!sourceEls || sourceEls.length === 0) return false;
+        var sawSourceUrl = false;
         for (var i = 0; i < sourceEls.length; i++) {
           var sUrl = String(sourceEls[i].src || "").trim();
-          if (sUrl && !isSafeSourceUrl(sUrl, el)) return false;
+          if (!sUrl) continue;
+          sawSourceUrl = true;
+          if (!isSafeSourceUrl(sUrl, el)) return false;
         }
-        return true;
+        return sawSourceUrl;
       } catch (e) {
         return false;
       }

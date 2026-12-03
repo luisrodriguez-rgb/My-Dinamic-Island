@@ -329,6 +329,49 @@ struct SafariTabBridgeTests {
         try composite.start()
         composite.stop()
     }
+
+    @Test("SafariTabBridge deduplicates colliding tabId entries across polls without crashing")
+    func deduplicatesCollidingTabIds() async throws {
+        let duplicateJSON = #"""
+        {
+          "status": "ok",
+          "tabs": [
+            {"tabId": 777, "windowId": 1, "tabIndex": 1, "title": "First", "url": "https://a.example", "audible": true, "gain": 0.5, "muted": false, "captureState": "idle"},
+            {"tabId": 777, "windowId": 1, "tabIndex": 2, "title": "Duplicate", "url": "https://b.example", "audible": true, "gain": 0.9, "muted": false, "captureState": "idle"}
+          ]
+        }
+        """#
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { true },
+            scriptRunner: { _, _ in SafariScriptResult(exitCode: 0, stdout: duplicateJSON, stderr: "") }
+        )
+
+        let tabBox = StreamBox<[BrowserTab]>()
+        let stream = bridge.tabUpdates()
+        let task = Task {
+            for await tabs in stream {
+                await tabBox.append(tabs)
+            }
+        }
+        defer { task.cancel() }
+
+        try bridge.start()
+        let gotFirst = await waitUntilCondition {
+            (await tabBox.latest ?? []).count == 1
+        }
+        #expect(gotFirst)
+
+        // Second poll exercises updateConnectedTabs merge path across duplicate JSON payloads.
+        bridge.setTabVolume(clientId: SafariTabBridge.clientId, tabId: 777, gain: 0.7)
+        bridge.requestSync()
+        let stayedUnique = await waitUntilCondition {
+            let tabs = await tabBox.latest ?? []
+            return tabs.count == 1 && tabs[0].title == "First"
+        }
+        #expect(stayedUnique)
+        bridge.stop()
+    }
 }
 
 private final class LockValue<T>: @unchecked Sendable {
