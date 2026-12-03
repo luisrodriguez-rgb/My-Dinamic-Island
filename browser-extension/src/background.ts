@@ -307,18 +307,24 @@ async function sendToTabContent(
     return { ok: false, error: "No accessible frames in tab." };
   }
 
-  let bestSuccess: ContentResponse | null = null;
+  let bestSuccess: Extract<ContentResponse, { ok: true }> | null = null;
+  let anyVolumeTarget = false;
   let lastError = "No media element found in tab frames.";
 
   for (const frameId of candidateFrames) {
     const res = await sendToFrame(tabId, frameId, request, true);
     if (res.ok) {
       recordFrameMedia(tabId, frameId, res.media);
+      if (res.hasVolumeTarget) {
+        anyVolumeTarget = true;
+      }
       if (res.media.hasMedia) {
         bestSuccess = res;
         if (!broadcastAllFrames) {
           return res;
         }
+      } else if (res.hasVolumeTarget && !bestSuccess?.media.hasMedia) {
+        bestSuccess = res;
       } else if (!bestSuccess) {
         bestSuccess = res;
       }
@@ -327,7 +333,10 @@ async function sendToTabContent(
     }
   }
 
-  return bestSuccess ?? { ok: false, error: lastError };
+  if (bestSuccess) {
+    return anyVolumeTarget ? { ...bestSuccess, hasVolumeTarget: true } : bestSuccess;
+  }
+  return { ok: false, error: lastError };
 }
 
 function getTabMediaStreamId(tabId: number): Promise<string> {
@@ -672,7 +681,7 @@ async function applySingleVolumeUpdate(
         tab.url
       );
 
-      if (contentRes.ok && contentRes.media.hasMedia) {
+      if (contentRes.ok && (contentRes.media.hasMedia || contentRes.hasVolumeTarget)) {
         mergeMediaSnapshot(record, contentRes.media);
         record.captureState = "idle";
         record.errorMessage = null;
@@ -1254,7 +1263,7 @@ async function handleTabUpdated(
         liveTab.url &&
         isCapturableTabUrl(liveTab.url)
       ) {
-        await sendToTabContent(
+        const reapplied = await sendToTabContent(
           tabId,
           {
             target: "content",
@@ -1264,6 +1273,10 @@ async function handleTabUpdated(
           },
           liveTab.url
         );
+        if (reapplied.ok && mergeMediaSnapshot(record, reapplied.media)) {
+          await persistTabRecords();
+          scheduleTabsUpdate();
+        }
       }
     }
 

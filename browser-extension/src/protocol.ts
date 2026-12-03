@@ -152,6 +152,7 @@ export type ContentResponse =
   | {
       ok: true;
       media: ContentMediaSnapshot;
+      hasVolumeTarget?: boolean;
     }
   | {
       ok: false;

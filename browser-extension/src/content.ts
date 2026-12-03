@@ -220,15 +220,21 @@ async function handleContentRequest(request: ContentRequest): Promise<ContentRes
       desiredMuted = Boolean(request.muted);
       hasVolumeOverride = Math.abs(clamped - 1.0) > 0.0005 || desiredMuted;
       const elements = collectMediaElements(document);
+      let appliedCount = 0;
       for (const el of elements) {
         try {
           el.volume = clamped;
           el.muted = desiredMuted;
+          appliedCount += 1;
         } catch {
           // Ignore detached media elements.
         }
       }
-      return { ok: true, media: buildMediaSnapshot(elements.length > 0) };
+      return {
+        ok: true,
+        media: buildMediaSnapshot(false),
+        hasVolumeTarget: appliedCount > 0,
+      };
     }
 
     case "CONTENT_TOGGLE_PLAY_PAUSE": {
