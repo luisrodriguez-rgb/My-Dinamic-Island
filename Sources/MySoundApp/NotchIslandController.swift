@@ -175,15 +175,14 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             x: round(metrics.screen.frame.midX - canvasSize.width / 2),
             y: round(metrics.screen.frame.maxY - canvasSize.height - topOffset)
         )
+        panel.hasShadow = false
+        panel.setFrame(NSRect(origin: origin, size: canvasSize), display: true, animate: false)
         containerView?.visibleContentInsets = NSEdgeInsets(
             top: 0,
             left: NotchIslandView.canvasHorizontalPadding,
             bottom: NotchIslandView.canvasBottomPadding,
             right: NotchIslandView.canvasHorizontalPadding
         )
-        panel.hasShadow = false
-        panel.setFrame(NSRect(origin: origin, size: canvasSize), display: true, animate: false)
-        containerView?.updateTrackingAreas()
         if pinned {
             panel.makeKeyAndOrderFront(nil)
         } else {
@@ -223,6 +222,7 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
                   let self,
                   self.animationGeneration == gen,
                   !self.isExpanded else { return }
+            self.collapseShrinkTask = nil
             self.syncPresentationFrame(makeKey: false, animateMorph: false)
         }
     }
@@ -343,6 +343,9 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             panel?.orderOut(nil)
             return
         }
+        if collapseShrinkTask != nil && !isExpanded {
+            return
+        }
 
         presentation.notchSize = metrics.notchSize
         presentation.hasPhysicalNotch = metrics.hasPhysicalNotch
@@ -413,10 +416,9 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             x: round(metrics.screen.frame.midX - canvasSize.width / 2),
             y: round(metrics.screen.frame.maxY - canvasSize.height - topOffset)
         )
-        containerView?.visibleContentInsets = contentInsets
         panel.hasShadow = false
         panel.setFrame(NSRect(origin: origin, size: canvasSize), display: true, animate: false)
-        containerView?.updateTrackingAreas()
+        containerView?.visibleContentInsets = contentInsets
         if makeKey {
             panel.makeKeyAndOrderFront(nil)
         } else {
