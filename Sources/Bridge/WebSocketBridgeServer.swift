@@ -1,0 +1,606 @@
+import Foundation
+import MySoundCore
+import Network
+
+/// Local WebSocket bridge server listening exclusively on `127.0.0.1` for Chromium MV3 extension clients.
+public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Sendable {
+    private struct ClientSession {
+        let id: UUID
+        let connection: NWConnection
+        var isReady: Bool = false
+        var clientId: String?
+        var browserName: String?
+        var tabs: [Int: BrowserTab] = [:]
+        var lastSeen: Date = Date()
+    }
+
+    private enum ListenerSetupError: Error {
+        case invalidPort(UInt16)
+    }
+
+    private static let heartbeatIntervalSeconds = 20
+    private static let maxWebSocketMessageSize = 4 * 1024 * 1024
+
+    private let requestedPort: UInt16
+    private let queue = DispatchQueue(label: "com.mysound.bridge")
+    private let stateLock = NSLock()
+    private let tabBroadcaster = StreamBroadcaster<[BrowserTab]>(initialValue: [])
+    private let connectionStateBroadcaster = StreamBroadcaster<BridgeConnectionState>(initialValue: .stopped)
+
+    private var isStarted = false
+    private var listenerID: UUID?
+    private var listener: NWListener?
+    private var timerID: UUID?
+    private var heartbeatTimer: DispatchSourceTimer?
+    private var _actualPort: UInt16?
+    private var sessions: [UUID: ClientSession] = [:]
+    private var clientIndex: [String: UUID] = [:]
+
+    /// Creates a bridge server configured to bind on `127.0.0.1` using `port` (or an ephemeral port when `0`).
+    public init(port: UInt16 = 48921) {
+        self.requestedPort = port
+    }
+
+    deinit {
+        stop()
+        tabBroadcaster.finishAll()
+        connectionStateBroadcaster.finishAll()
+    }
+
+    /// Returns the actual bound TCP port once the underlying `NWListener` enters `.ready`.
+    public var actualPort: UInt16? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _actualPort
+    }
+
+    /// Starts listening for WebSocket connections on `127.0.0.1`. Idempotent if already started.
+    public func start() throws {
+        stateLock.lock()
+        if isStarted {
+            stateLock.unlock()
+            return
+        }
+
+        let targetPort: NWEndpoint.Port
+        if requestedPort == 0 {
+            targetPort = .any
+        } else if let explicitPort = NWEndpoint.Port(rawValue: requestedPort) {
+            targetPort = explicitPort
+        } else {
+            let error = ListenerSetupError.invalidPort(requestedPort)
+            connectionStateBroadcaster.send(.failed("Invalid port \(requestedPort)"))
+            stateLock.unlock()
+            throw error
+        }
+
+        let wsOptions = NWProtocolWebSocket.Options()
+        wsOptions.autoReplyPing = true
+        wsOptions.maximumMessageSize = Self.maxWebSocketMessageSize
+
+        let parameters = NWParameters.tcp
+        parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        parameters.requiredLocalEndpoint = NWEndpoint.hostPort(
+            host: .ipv4(.loopback),
+            port: targetPort
+        )
+
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: parameters)
+        } catch {
+            connectionStateBroadcaster.send(.failed(error.localizedDescription))
+            stateLock.unlock()
+            throw error
+        }
+
+        let newListenerID = UUID()
+        let newTimerID = UUID()
+        let newTimer = DispatchSource.makeTimerSource(queue: queue)
+        newTimer.schedule(
+            deadline: .now() + .seconds(Self.heartbeatIntervalSeconds),
+            repeating: .seconds(Self.heartbeatIntervalSeconds),
+            leeway: .seconds(1)
+        )
+        newTimer.setEventHandler { [weak self, newTimerID] in
+            self?.handleHeartbeat(timerID: newTimerID)
+        }
+
+        newListener.stateUpdateHandler = { [weak self, newListenerID] state in
+            self?.handleListenerState(listenerID: newListenerID, state: state)
+        }
+        newListener.newConnectionHandler = { [weak self, newListenerID] connection in
+            self?.handleNewConnection(listenerID: newListenerID, connection: connection)
+        }
+
+        isStarted = true
+        listenerID = newListenerID
+        listener = newListener
+        timerID = newTimerID
+        heartbeatTimer = newTimer
+        _actualPort = nil
+
+        newListener.start(queue: queue)
+        newTimer.resume()
+        stateLock.unlock()
+    }
+
+    /// Stops listening, cancels active connections and heartbeats, clears cached tabs, and publishes `.stopped` and `[]`.
+    public func stop() {
+        stateLock.lock()
+        let wasActive = isStarted || connectionStateBroadcaster.latestValue != .stopped || !sessions.isEmpty
+        let activeListener = listener
+        let activeTimer = heartbeatTimer
+        let activeConnections = sessions.values.map(\.connection)
+
+        isStarted = false
+        listenerID = nil
+        listener = nil
+        timerID = nil
+        heartbeatTimer = nil
+        _actualPort = nil
+        sessions.removeAll()
+        clientIndex.removeAll()
+
+        if wasActive {
+            tabBroadcaster.send([])
+            connectionStateBroadcaster.send(.stopped)
+        }
+        stateLock.unlock()
+
+        activeTimer?.cancel()
+        for connection in activeConnections {
+            connection.cancel()
+        }
+        activeListener?.cancel()
+    }
+
+    /// Sends a `setVolume` command to the matching connected client and optimistically updates the cached tab gain.
+    public func setTabVolume(clientId: String, tabId: Int, gain: Float) {
+        let clampedGain = GainLimits.clamp(gain)
+        let target = updateSessionTab(clientId: clientId, tabId: tabId) { tab in
+            tab.gain = clampedGain
+        }
+        guard let target else { return }
+        send(.setVolume(tabId: tabId, gain: clampedGain), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Sends a `setMute` command to the matching connected client and optimistically updates the cached tab mute state.
+    public func setTabMuted(clientId: String, tabId: Int, muted: Bool) {
+        let target = updateSessionTab(clientId: clientId, tabId: tabId) { tab in
+            tab.isMuted = muted
+        }
+        guard let target else { return }
+        send(.setMute(tabId: tabId, muted: muted), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Sends a `resetTab` command to the matching connected client and optimistically resets the cached tab state.
+    public func resetTab(clientId: String, tabId: Int) {
+        let target = updateSessionTab(clientId: clientId, tabId: tabId) { tab in
+            tab.gain = GainLimits.unity
+            tab.isMuted = false
+            tab.captureState = .idle
+            tab.errorMessage = nil
+        }
+        guard let target else { return }
+        send(.resetTab(tabId: tabId), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Broadcasts `requestSync` to all ready client connections.
+    public func requestSync() {
+        let targets = activeReadyConnections()
+        for (sessionID, connection) in targets {
+            send(.requestSync, on: connection, sessionID: sessionID)
+        }
+    }
+
+    /// Returns a multi-subscriber stream of merged browser tabs across all active clients.
+    public func tabUpdates() -> AsyncStream<[BrowserTab]> {
+        tabBroadcaster.stream()
+    }
+
+    /// Returns a multi-subscriber stream of bridge connection state updates.
+    public func connectionStateUpdates() -> AsyncStream<BridgeConnectionState> {
+        connectionStateBroadcaster.stream()
+    }
+
+    // MARK: - Listener & Connection Lifecycle
+
+    private func handleListenerState(listenerID: UUID, state: NWListener.State) {
+        var timerToCancel: DispatchSourceTimer?
+        var listenerToCancel: NWListener?
+        var connectionsToCancel: [NWConnection] = []
+
+        stateLock.lock()
+        guard isStarted, self.listenerID == listenerID, let currentListener = listener else {
+            stateLock.unlock()
+            return
+        }
+
+        switch state {
+        case .ready:
+            let boundPort = currentListener.port?.rawValue ?? requestedPort
+            _actualPort = boundPort
+            emitConnectionStateLocked()
+
+        case let .failed(error):
+            timerToCancel = heartbeatTimer
+            listenerToCancel = listener
+            connectionsToCancel = sessions.values.map(\.connection)
+
+            isStarted = false
+            self.listenerID = nil
+            listener = nil
+            timerID = nil
+            heartbeatTimer = nil
+            _actualPort = nil
+            sessions.removeAll()
+            clientIndex.removeAll()
+
+            tabBroadcaster.sendIfChanged([])
+            connectionStateBroadcaster.send(.failed(error.localizedDescription))
+
+        case .cancelled:
+            timerToCancel = heartbeatTimer
+            connectionsToCancel = sessions.values.map(\.connection)
+
+            isStarted = false
+            self.listenerID = nil
+            listener = nil
+            timerID = nil
+            heartbeatTimer = nil
+            _actualPort = nil
+            sessions.removeAll()
+            clientIndex.removeAll()
+
+            tabBroadcaster.sendIfChanged([])
+            connectionStateBroadcaster.sendIfChanged(.stopped)
+
+        case .setup, .waiting:
+            break
+
+        @unknown default:
+            break
+        }
+        stateLock.unlock()
+
+        timerToCancel?.cancel()
+        for connection in connectionsToCancel {
+            connection.cancel()
+        }
+        listenerToCancel?.cancel()
+    }
+
+    private func handleNewConnection(listenerID: UUID, connection: NWConnection) {
+        stateLock.lock()
+        guard isStarted, self.listenerID == listenerID else {
+            stateLock.unlock()
+            connection.cancel()
+            return
+        }
+
+        let sessionID = UUID()
+        sessions[sessionID] = ClientSession(id: sessionID, connection: connection)
+        stateLock.unlock()
+
+        connection.stateUpdateHandler = { [weak self, sessionID] state in
+            self?.handleConnectionState(sessionID: sessionID, state: state)
+        }
+        connection.start(queue: queue)
+    }
+
+    private func handleConnectionState(sessionID: UUID, state: NWConnection.State) {
+        switch state {
+        case .ready:
+            stateLock.lock()
+            guard isStarted, var session = sessions[sessionID] else {
+                stateLock.unlock()
+                return
+            }
+            session.isReady = true
+            session.lastSeen = Date()
+            sessions[sessionID] = session
+            let connection = session.connection
+            emitConnectionStateLocked()
+            stateLock.unlock()
+
+            receiveNextMessage(on: connection, sessionID: sessionID)
+
+        case .failed:
+            cleanupSession(sessionID: sessionID, cancelConnection: true)
+
+        case .cancelled:
+            cleanupSession(sessionID: sessionID, cancelConnection: false)
+
+        case .setup, .waiting, .preparing:
+            break
+
+        @unknown default:
+            break
+        }
+    }
+
+    private func receiveNextMessage(on connection: NWConnection, sessionID: UUID) {
+        connection.receiveMessage { [weak self, sessionID] content, context, isComplete, error in
+            self?.handleReceivedMessage(
+                sessionID: sessionID,
+                content: content,
+                context: context,
+                isComplete: isComplete,
+                error: error
+            )
+        }
+    }
+
+    private func handleReceivedMessage(
+        sessionID: UUID,
+        content: Data?,
+        context: NWConnection.ContentContext?,
+        isComplete: Bool,
+        error: NWError?
+    ) {
+        if error != nil {
+            cleanupSession(sessionID: sessionID, cancelConnection: true)
+            return
+        }
+
+        let wsMetadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+            as? NWProtocolWebSocket.Metadata
+
+        if wsMetadata?.opcode == .close || (content == nil && isComplete && wsMetadata == nil) {
+            cleanupSession(sessionID: sessionID, cancelConnection: true)
+            return
+        }
+
+        if wsMetadata?.opcode == .text, let data = content {
+            if let message = try? JSONDecoder().decode(ClientMessage.self, from: data) {
+                processClientMessage(message, from: sessionID)
+            }
+        }
+
+        if let connection = activeConnection(for: sessionID) {
+            receiveNextMessage(on: connection, sessionID: sessionID)
+        }
+    }
+
+    private func processClientMessage(_ message: ClientMessage, from sessionID: UUID) {
+        switch message {
+        case let .hello(_, clientId, browserName):
+            var replacedConnection: NWConnection?
+
+            stateLock.lock()
+            guard isStarted, var session = sessions[sessionID] else {
+                stateLock.unlock()
+                return
+            }
+
+            if let previousClientId = session.clientId,
+               previousClientId != clientId,
+               clientIndex[previousClientId] == sessionID {
+                clientIndex.removeValue(forKey: previousClientId)
+            }
+
+            var removedTabs = false
+            if let oldSessionID = clientIndex[clientId],
+               oldSessionID != sessionID,
+               let oldSession = sessions.removeValue(forKey: oldSessionID) {
+                replacedConnection = oldSession.connection
+                removedTabs = !oldSession.tabs.isEmpty
+            }
+
+            session.clientId = clientId
+            session.browserName = browserName
+            session.lastSeen = Date()
+            sessions[sessionID] = session
+            clientIndex[clientId] = sessionID
+
+            if removedTabs {
+                emitTabsLocked()
+            }
+            emitConnectionStateLocked()
+            let connection = session.connection
+            stateLock.unlock()
+
+            replacedConnection?.cancel()
+            send(.welcome(version: 1, serverName: "My-Sound"), on: connection, sessionID: sessionID)
+            send(.requestSync, on: connection, sessionID: sessionID)
+
+        case let .tabsUpdate(clientId, wireTabs):
+            stateLock.lock()
+            guard isStarted, var session = sessions[sessionID] else {
+                stateLock.unlock()
+                return
+            }
+
+            if session.clientId == nil {
+                session.clientId = clientId
+                if session.browserName == nil {
+                    session.browserName = "Browser"
+                }
+                if clientIndex[clientId] == nil {
+                    clientIndex[clientId] = sessionID
+                }
+            }
+
+            let effectiveClientId = session.clientId ?? clientId
+            guard effectiveClientId == clientId else {
+                stateLock.unlock()
+                return
+            }
+
+            let browserName = session.browserName ?? "Browser"
+            var updatedTabs: [Int: BrowserTab] = [:]
+            updatedTabs.reserveCapacity(wireTabs.count)
+            for wireTab in wireTabs {
+                let tab = wireTab.toBrowserTab(clientId: effectiveClientId, browserName: browserName)
+                updatedTabs[tab.tabId] = tab
+            }
+
+            session.tabs = updatedTabs
+            session.lastSeen = Date()
+            sessions[sessionID] = session
+            emitTabsLocked()
+            stateLock.unlock()
+
+        case let .tabState(clientId, tabId, gain, muted, captureState, errorMessage):
+            stateLock.lock()
+            guard isStarted, var session = sessions[sessionID] else {
+                stateLock.unlock()
+                return
+            }
+
+            let effectiveClientId = session.clientId ?? clientId
+            guard effectiveClientId == clientId else {
+                stateLock.unlock()
+                return
+            }
+
+            session.lastSeen = Date()
+            if var tab = session.tabs[tabId] {
+                tab.gain = GainLimits.clamp(gain)
+                tab.isMuted = muted
+                tab.captureState = captureState
+                tab.errorMessage = errorMessage
+                session.tabs[tabId] = tab
+                sessions[sessionID] = session
+                emitTabsLocked()
+            } else {
+                sessions[sessionID] = session
+            }
+            stateLock.unlock()
+
+        case .pong:
+            stateLock.lock()
+            if isStarted, var session = sessions[sessionID] {
+                session.lastSeen = Date()
+                sessions[sessionID] = session
+            }
+            stateLock.unlock()
+        }
+    }
+
+    private func handleHeartbeat(timerID: UUID) {
+        stateLock.lock()
+        guard isStarted, self.timerID == timerID else {
+            stateLock.unlock()
+            return
+        }
+        let targets = sessions.values.filter(\.isReady).map { ($0.id, $0.connection) }
+        stateLock.unlock()
+
+        guard !targets.isEmpty else { return }
+        let pingMessage = ServerMessage.ping(timestamp: Int64(Date().timeIntervalSince1970))
+        for (sessionID, connection) in targets {
+            send(pingMessage, on: connection, sessionID: sessionID)
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func send(_ message: ServerMessage, on connection: NWConnection, sessionID: UUID) {
+        guard let data = try? JSONEncoder().encode(message) else { return }
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "text", metadata: [metadata])
+        connection.send(
+            content: data,
+            contentContext: context,
+            isComplete: true,
+            completion: .contentProcessed { [weak self, sessionID] error in
+                if error != nil {
+                    self?.cleanupSession(sessionID: sessionID, cancelConnection: true)
+                }
+            }
+        )
+    }
+
+    private func updateSessionTab(
+        clientId: String,
+        tabId: Int,
+        mutate: (inout BrowserTab) -> Void
+    ) -> (sessionID: UUID, connection: NWConnection)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+
+        guard isStarted,
+              let sessionID = clientIndex[clientId],
+              var session = sessions[sessionID],
+              session.isReady else {
+            return nil
+        }
+
+        if var tab = session.tabs[tabId] {
+            mutate(&tab)
+            session.tabs[tabId] = tab
+            sessions[sessionID] = session
+            emitTabsLocked()
+        }
+
+        return (sessionID, session.connection)
+    }
+
+    private func activeReadyConnections() -> [(UUID, NWConnection)] {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isStarted else { return [] }
+        return sessions.values.filter(\.isReady).map { ($0.id, $0.connection) }
+    }
+
+    private func activeConnection(for sessionID: UUID) -> NWConnection? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isStarted else { return nil }
+        return sessions[sessionID]?.connection
+    }
+
+    private func cleanupSession(sessionID: UUID, cancelConnection: Bool) {
+        stateLock.lock()
+        guard let removedSession = sessions.removeValue(forKey: sessionID) else {
+            stateLock.unlock()
+            return
+        }
+
+        if let clientId = removedSession.clientId, clientIndex[clientId] == sessionID {
+            clientIndex.removeValue(forKey: clientId)
+        }
+
+        if !removedSession.tabs.isEmpty {
+            emitTabsLocked()
+        }
+        emitConnectionStateLocked()
+        stateLock.unlock()
+
+        if cancelConnection {
+            removedSession.connection.cancel()
+        }
+    }
+
+    private func emitTabsLocked() {
+        let merged = Self.mergedSortedTabs(from: sessions)
+        tabBroadcaster.sendIfChanged(merged)
+    }
+
+    private func emitConnectionStateLocked() {
+        guard isStarted, let port = _actualPort else { return }
+        let connectedCount = sessions.values.filter(\.isReady).count
+        connectionStateBroadcaster.sendIfChanged(.listening(port: port, connectedClients: connectedCount))
+    }
+
+    private static func mergedSortedTabs(from sessions: [UUID: ClientSession]) -> [BrowserTab] {
+        sessions.values
+            .flatMap { $0.tabs.values }
+            .sorted { lhs, rhs in
+                if lhs.browserName != rhs.browserName {
+                    return lhs.browserName < rhs.browserName
+                }
+                let lhsWindow = lhs.windowId ?? 0
+                let rhsWindow = rhs.windowId ?? 0
+                if lhsWindow != rhsWindow {
+                    return lhsWindow < rhsWindow
+                }
+                if lhs.tabId != rhs.tabId {
+                    return lhs.tabId < rhs.tabId
+                }
+                return lhs.clientId < rhs.clientId
+            }
+    }
+}

@@ -1,0 +1,569 @@
+import Foundation
+import Network
+import Testing
+@testable import Bridge
+@testable import MySoundCore
+
+private enum BridgeTestError: Error {
+    case timedOut
+    case streamEnded
+    case connectionClosed
+    case invalidJSON
+}
+
+/// Minimal real `NWConnection` WebSocket client for end-to-end tests against `WebSocketBridgeServer`.
+private final class TestWebSocketClient: @unchecked Sendable {
+    private struct ConnectWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Void, Error>
+        let timeoutTask: Task<Void, Never>
+    }
+
+    private struct FrameWaiter {
+        let id: UUID
+        let continuation: CheckedContinuation<Data, Error>
+        let timeoutTask: Task<Void, Never>
+    }
+
+    private let connection: NWConnection
+    private let queue = DispatchQueue(label: "com.mysound.bridge.testclient")
+    private let lock = NSLock()
+
+    private var connectWaiter: ConnectWaiter?
+    private var bufferedFrames: [Data] = []
+    private var frameWaiters: [FrameWaiter] = []
+    private var cancelledIDs: Set<UUID> = []
+    private var isClosed = false
+
+    init(port: UInt16) {
+        let wsOptions = NWProtocolWebSocket.Options()
+        wsOptions.autoReplyPing = true
+        let parameters = NWParameters.tcp
+        parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
+        let endpoint = NWEndpoint.url(URL(string: "ws://127.0.0.1:\(port)")!)
+        self.connection = NWConnection(to: endpoint, using: parameters)
+    }
+
+    deinit {
+        cancel()
+    }
+
+    func connect(timeout: Duration = .seconds(5)) async throws {
+        let connectID = UUID()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                beginConnect(id: connectID, timeout: timeout, continuation: continuation)
+            }
+        } onCancel: {
+            resolveConnect(id: connectID, result: .failure(CancellationError()))
+        }
+    }
+
+    func send(_ message: ClientMessage) async throws {
+        let data = try JSONEncoder().encode(message)
+        let metadata = NWProtocolWebSocket.Metadata(opcode: .text)
+        let context = NWConnection.ContentContext(identifier: "text", metadata: [metadata])
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            connection.send(
+                content: data,
+                contentContext: context,
+                isComplete: true,
+                completion: .contentProcessed { error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            )
+        }
+    }
+
+    func receiveNextFrame(timeout: Duration = .seconds(5)) async throws -> Data {
+        let waiterID = UUID()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                beginFrameWaiter(id: waiterID, timeout: timeout, continuation: continuation)
+            }
+        } onCancel: {
+            resolveFrameWaiter(id: waiterID, result: .failure(CancellationError()))
+        }
+    }
+
+    func receiveServerMessage(timeout: Duration = .seconds(5)) async throws -> ServerMessage {
+        let data = try await receiveNextFrame(timeout: timeout)
+        return try JSONDecoder().decode(ServerMessage.self, from: data)
+    }
+
+    func cancel() {
+        closeAll(with: BridgeTestError.connectionClosed)
+        connection.cancel()
+    }
+
+    // MARK: - Synchronized State Helpers
+
+    private func beginConnect(
+        id: UUID,
+        timeout: Duration,
+        continuation: CheckedContinuation<Void, Error>
+    ) {
+        lock.lock()
+        if cancelledIDs.remove(id) != nil {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if isClosed {
+            lock.unlock()
+            continuation.resume(throwing: BridgeTestError.connectionClosed)
+            return
+        }
+
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.resolveConnect(id: id, result: .failure(BridgeTestError.timedOut))
+        }
+        connectWaiter = ConnectWaiter(id: id, continuation: continuation, timeoutTask: timeoutTask)
+        connection.stateUpdateHandler = { [weak self, id] state in
+            self?.handleConnectionState(state, connectID: id)
+        }
+        connection.start(queue: queue)
+        lock.unlock()
+    }
+
+    private func handleConnectionState(_ state: NWConnection.State, connectID: UUID) {
+        switch state {
+        case .ready:
+            resolveConnect(id: connectID, result: .success(()))
+            receiveNext()
+        case let .failed(error):
+            resolveConnect(id: connectID, result: .failure(error))
+            closeAll(with: error)
+        case .cancelled:
+            resolveConnect(id: connectID, result: .failure(BridgeTestError.connectionClosed))
+            closeAll(with: BridgeTestError.connectionClosed)
+        case .setup, .waiting, .preparing:
+            break
+        @unknown default:
+            break
+        }
+    }
+
+    private func resolveConnect(id: UUID, result: Result<Void, Error>) {
+        lock.lock()
+        guard let waiter = connectWaiter, waiter.id == id else {
+            if case let .failure(error) = result, error is CancellationError {
+                cancelledIDs.insert(id)
+            }
+            lock.unlock()
+            return
+        }
+        connectWaiter = nil
+        lock.unlock()
+
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(with: result)
+    }
+
+    private func beginFrameWaiter(
+        id: UUID,
+        timeout: Duration,
+        continuation: CheckedContinuation<Data, Error>
+    ) {
+        lock.lock()
+        if cancelledIDs.remove(id) != nil {
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+        if !bufferedFrames.isEmpty {
+            let next = bufferedFrames.removeFirst()
+            lock.unlock()
+            continuation.resume(returning: next)
+            return
+        }
+        if isClosed {
+            lock.unlock()
+            continuation.resume(throwing: BridgeTestError.connectionClosed)
+            return
+        }
+
+        let timeoutTask = Task { [weak self] in
+            try? await Task.sleep(for: timeout)
+            self?.resolveFrameWaiter(id: id, result: .failure(BridgeTestError.timedOut))
+        }
+        frameWaiters.append(FrameWaiter(id: id, continuation: continuation, timeoutTask: timeoutTask))
+        lock.unlock()
+    }
+
+    private func resolveFrameWaiter(id: UUID, result: Result<Data, Error>) {
+        lock.lock()
+        guard let index = frameWaiters.firstIndex(where: { $0.id == id }) else {
+            if case let .failure(error) = result, error is CancellationError {
+                cancelledIDs.insert(id)
+            }
+            lock.unlock()
+            return
+        }
+        let waiter = frameWaiters.remove(at: index)
+        lock.unlock()
+
+        waiter.timeoutTask.cancel()
+        waiter.continuation.resume(with: result)
+    }
+
+    private func receiveNext() {
+        connection.receiveMessage { [weak self] content, context, isComplete, error in
+            guard let self else { return }
+            if let error {
+                self.closeAll(with: error)
+                return
+            }
+
+            let wsMetadata = context?.protocolMetadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            if wsMetadata?.opcode == .close || (content == nil && isComplete && wsMetadata == nil) {
+                self.closeAll(with: BridgeTestError.connectionClosed)
+                return
+            }
+
+            if wsMetadata?.opcode == .text, let data = content {
+                self.enqueueFrame(data)
+            }
+
+            if !self.closedFlag() {
+                self.receiveNext()
+            }
+        }
+    }
+
+    private func enqueueFrame(_ data: Data) {
+        lock.lock()
+        if !frameWaiters.isEmpty {
+            let waiter = frameWaiters.removeFirst()
+            lock.unlock()
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(returning: data)
+            return
+        }
+        bufferedFrames.append(data)
+        lock.unlock()
+    }
+
+    private func closedFlag() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return isClosed
+    }
+
+    private func closeAll(with error: Error) {
+        lock.lock()
+        isClosed = true
+        let pendingConnect = connectWaiter
+        connectWaiter = nil
+        let pendingFrames = frameWaiters
+        frameWaiters.removeAll()
+        lock.unlock()
+
+        if let pendingConnect {
+            pendingConnect.timeoutTask.cancel()
+            pendingConnect.continuation.resume(throwing: error)
+        }
+        for waiter in pendingFrames {
+            waiter.timeoutTask.cancel()
+            waiter.continuation.resume(throwing: error)
+        }
+    }
+}
+
+private func waitForValue<T: Sendable>(
+    in stream: AsyncStream<T>,
+    timeout: Duration = .seconds(5),
+    matching predicate: @escaping @Sendable (T) -> Bool
+) async throws -> T {
+    try await withThrowingTaskGroup(of: T.self) { group in
+        group.addTask {
+            for await value in stream {
+                if predicate(value) {
+                    return value
+                }
+            }
+            throw BridgeTestError.streamEnded
+        }
+        group.addTask {
+            try await Task.sleep(for: timeout)
+            throw BridgeTestError.timedOut
+        }
+        guard let result = try await group.next() else {
+            throw BridgeTestError.streamEnded
+        }
+        group.cancelAll()
+        return result
+    }
+}
+
+@Suite("WebSocketBridgeServer & MockBridgeService")
+struct WebSocketBridgeServerTests {
+    @Test("Full round-trip handshake, tab updates, volume/mute commands, and disconnect cleanup")
+    func fullWebSocketRoundTrip() async throws {
+        let server = WebSocketBridgeServer(port: 0)
+        defer { server.stop() }
+
+        try server.start()
+
+        let listeningState = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening = state { return true }
+            return false
+        }
+        guard case let .listening(boundPort, initialClients) = listeningState else {
+            Issue.record("Expected listening state, got \(listeningState)")
+            return
+        }
+        #expect(boundPort > 0)
+        #expect(initialClients == 0)
+        #expect(server.actualPort == boundPort)
+
+        let client = TestWebSocketClient(port: boundPort)
+        defer { client.cancel() }
+        try await client.connect()
+
+        let clientId = "chrome-client-1"
+        try await client.send(.hello(version: 1, clientId: clientId, browserName: "Chrome"))
+
+        let welcome = try await client.receiveServerMessage()
+        #expect(welcome == .welcome(version: 1, serverName: "My-Sound"))
+
+        let syncRequest = try await client.receiveServerMessage()
+        #expect(syncRequest == .requestSync)
+
+        let connectedState = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening(_, 1) = state { return true }
+            return false
+        }
+        #expect(connectedState == .listening(port: boundPort, connectedClients: 1))
+
+        let wireTab = WireTab(
+            tabId: 123,
+            windowId: 1,
+            title: "YouTube - Lo-Fi Beats",
+            url: "https://www.youtube.com/watch?v=123",
+            favIconUrl: "https://www.youtube.com/favicon.ico",
+            audible: true,
+            gain: 1.0,
+            muted: false,
+            captureState: .idle,
+            errorMessage: nil
+        )
+        try await client.send(.tabsUpdate(clientId: clientId, tabs: [wireTab]))
+
+        let emittedTabs = try await waitForValue(in: server.tabUpdates()) { tabs in
+            tabs.count == 1 && tabs.first?.tabId == 123
+        }
+        #expect(emittedTabs == [wireTab.toBrowserTab(clientId: clientId, browserName: "Chrome")])
+
+        server.setTabVolume(clientId: clientId, tabId: 123, gain: 0.4)
+        server.setTabMuted(clientId: clientId, tabId: 123, muted: true)
+
+        let volumeData = try await client.receiveNextFrame()
+        let volumeJSON = try JSONSerialization.jsonObject(with: volumeData) as? [String: Any]
+        #expect(volumeJSON?["action"] as? String == "setVolume")
+        #expect(volumeJSON?["tabId"] as? Int == 123)
+        #expect(abs(((volumeJSON?["gain"] as? Double) ?? -1.0) - 0.4) < 0.001)
+        #expect(try JSONDecoder().decode(ServerMessage.self, from: volumeData) == .setVolume(tabId: 123, gain: 0.4))
+
+        let muteData = try await client.receiveNextFrame()
+        let muteJSON = try JSONSerialization.jsonObject(with: muteData) as? [String: Any]
+        #expect(muteJSON?["action"] as? String == "setMute")
+        #expect(muteJSON?["tabId"] as? Int == 123)
+        #expect(muteJSON?["muted"] as? Bool == true)
+        #expect(try JSONDecoder().decode(ServerMessage.self, from: muteData) == .setMute(tabId: 123, muted: true))
+
+        let optimisticTabs = try await waitForValue(in: server.tabUpdates()) { tabs in
+            guard let tab = tabs.first else { return false }
+            return abs(tab.gain - 0.4) < 0.001 && tab.isMuted
+        }
+        #expect(optimisticTabs.count == 1)
+
+        client.cancel()
+
+        let clearedTabs = try await waitForValue(in: server.tabUpdates()) { $0.isEmpty }
+        #expect(clearedTabs.isEmpty)
+
+        let disconnectedState = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening(_, 0) = state { return true }
+            return false
+        }
+        #expect(disconnectedState == .listening(port: boundPort, connectedClients: 0))
+    }
+
+    @Test("Multi-client sorting, tabState incremental updates, resetTab, and hello replacement")
+    func multiClientSortAndReplacement() async throws {
+        let server = WebSocketBridgeServer(port: 0)
+        defer { server.stop() }
+        try server.start()
+
+        guard case let .listening(port, _) = try await waitForValue(in: server.connectionStateUpdates(), matching: {
+            if case .listening = $0 { return true }
+            return false
+        }) else {
+            Issue.record("Server did not start listening")
+            return
+        }
+
+        let clientA = TestWebSocketClient(port: port)
+        let clientB = TestWebSocketClient(port: port)
+        let clientAReplacement = TestWebSocketClient(port: port)
+        defer {
+            clientA.cancel()
+            clientB.cancel()
+            clientAReplacement.cancel()
+        }
+
+        try await clientA.connect()
+        try await clientB.connect()
+
+        try await clientA.send(.hello(version: 1, clientId: "edge-1", browserName: "Edge"))
+        _ = try await clientA.receiveServerMessage()
+        _ = try await clientA.receiveServerMessage()
+
+        try await clientB.send(.hello(version: 1, clientId: "brave-1", browserName: "Brave"))
+        _ = try await clientB.receiveServerMessage()
+        _ = try await clientB.receiveServerMessage()
+
+        try await clientA.send(.tabsUpdate(
+            clientId: "edge-1",
+            tabs: [
+                WireTab(tabId: 20, windowId: 2, title: "Edge Tab 2", audible: true),
+                WireTab(tabId: 10, windowId: nil, title: "Edge Tab 1", audible: true)
+            ]
+        ))
+        try await clientB.send(.tabsUpdate(
+            clientId: "brave-1",
+            tabs: [
+                WireTab(tabId: 30, windowId: 1, title: "Brave Tab", audible: true)
+            ]
+        ))
+
+        let mergedTabs = try await waitForValue(in: server.tabUpdates()) { $0.count == 3 }
+        #expect(mergedTabs.map(\.id) == ["brave-1:30", "edge-1:10", "edge-1:20"])
+
+        try await clientB.send(.tabState(
+            clientId: "brave-1",
+            tabId: 30,
+            gain: 1.5,
+            muted: false,
+            captureState: .active,
+            errorMessage: nil
+        ))
+        let updatedTabs = try await waitForValue(in: server.tabUpdates()) { tabs in
+            tabs.first(where: { $0.id == "brave-1:30" })?.captureState == .active
+        }
+        let braveTab = try #require(updatedTabs.first(where: { $0.id == "brave-1:30" }))
+        #expect(abs(braveTab.gain - 1.5) < 0.001)
+
+        server.resetTab(clientId: "brave-1", tabId: 30)
+        let resetMessage = try await clientB.receiveServerMessage()
+        #expect(resetMessage == .resetTab(tabId: 30))
+
+        try await clientAReplacement.connect()
+        try await clientAReplacement.send(.hello(version: 1, clientId: "edge-1", browserName: "Edge"))
+        #expect(try await clientAReplacement.receiveServerMessage() == .welcome(version: 1, serverName: "My-Sound"))
+        #expect(try await clientAReplacement.receiveServerMessage() == .requestSync)
+
+        let postReplaceState = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening(_, 2) = state { return true }
+            return false
+        }
+        #expect(postReplaceState == .listening(port: port, connectedClients: 2))
+
+        server.requestSync()
+        #expect(try await clientB.receiveServerMessage() == .requestSync)
+        #expect(try await clientAReplacement.receiveServerMessage() == .requestSync)
+    }
+
+    @Test("Start idempotency, stop cleanup, and clean restart")
+    func startStopRestartLifecycle() async throws {
+        let server = WebSocketBridgeServer(port: 0)
+        defer { server.stop() }
+
+        try server.start()
+        try server.start()
+
+        let firstListening = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening = state { return true }
+            return false
+        }
+        guard case let .listening(port1, 0) = firstListening else {
+            Issue.record("Expected listening state, got \(firstListening)")
+            return
+        }
+        #expect(server.actualPort == port1)
+
+        server.stop()
+        #expect(server.actualPort == nil)
+        let stoppedState = try await waitForValue(in: server.connectionStateUpdates()) { $0 == .stopped }
+        #expect(stoppedState == .stopped)
+
+        try server.start()
+        let restarted = try await waitForValue(in: server.connectionStateUpdates()) { state in
+            if case .listening = state { return true }
+            return false
+        }
+        if case let .listening(port2, 0) = restarted {
+            #expect(port2 > 0)
+        } else {
+            Issue.record("Expected restarted listening state, got \(restarted)")
+        }
+    }
+
+    @Test("MockBridgeService records actions and emits optimistic tab updates")
+    func mockBridgeServiceBehavior() async throws {
+        let initialTab = BrowserTab(
+            clientId: "mock-client",
+            browserName: "Chrome",
+            tabId: 42,
+            windowId: 1,
+            title: "Spotify Web Player",
+            audible: true
+        )
+        let mock = MockBridgeService(
+            initialTabs: [initialTab],
+            initialConnectionState: .listening(port: 48921, connectedClients: 1)
+        )
+
+        let startTabs = try await waitForValue(in: mock.tabUpdates()) { $0.count == 1 }
+        #expect(startTabs == [initialTab])
+
+        mock.setTabVolume(clientId: "mock-client", tabId: 42, gain: 3.0)
+        mock.setTabMuted(clientId: "mock-client", tabId: 42, muted: true)
+        mock.resetTab(clientId: "mock-client", tabId: 42)
+        mock.setSimulatedConnectionState(.listening(port: 48921, connectedClients: 2))
+
+        #expect(mock.recordedActions == [
+            MockBridgeService.RecordedAction(clientId: "mock-client", action: "setVolume", tabId: 42, gain: 2.0, muted: nil),
+            MockBridgeService.RecordedAction(clientId: "mock-client", action: "setMute", tabId: 42, gain: nil, muted: true),
+            MockBridgeService.RecordedAction(clientId: "mock-client", action: "resetTab", tabId: 42, gain: nil, muted: nil)
+        ])
+
+        let finalTabs = try await waitForValue(in: mock.tabUpdates()) { tabs in
+            tabs.first?.gain == 1.0 && tabs.first?.isMuted == false
+        }
+        #expect(finalTabs.count == 1)
+
+        let connState = try await waitForValue(in: mock.connectionStateUpdates()) {
+            $0 == .listening(port: 48921, connectedClients: 2)
+        }
+        #expect(connState == .listening(port: 48921, connectedClients: 2))
+
+        let newTab = BrowserTab(clientId: "mock-client", browserName: "Chrome", tabId: 99, title: "Twitch", audible: true)
+        mock.setSimulatedTabs([newTab])
+        let replacedTabs = try await waitForValue(in: mock.tabUpdates()) { $0 == [newTab] }
+        #expect(replacedTabs == [newTab])
+
+        mock.stop()
+        let stoppedTabs = try await waitForValue(in: mock.tabUpdates()) { $0.isEmpty }
+        #expect(stoppedTabs.isEmpty)
+        let stoppedConn = try await waitForValue(in: mock.connectionStateUpdates()) { $0 == .stopped }
+        #expect(stoppedConn == .stopped)
+    }
+}

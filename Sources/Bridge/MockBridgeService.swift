@@ -1,0 +1,180 @@
+import Foundation
+import MySoundCore
+
+/// Deterministic in-memory mock implementation of `BridgeServiceProtocol` for unit and UI tests.
+public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable {
+    public struct RecordedAction: Equatable, Sendable {
+        public let clientId: String
+        public let action: String
+        public let tabId: Int
+        public let gain: Float?
+        public let muted: Bool?
+
+        public init(
+            clientId: String,
+            action: String,
+            tabId: Int,
+            gain: Float? = nil,
+            muted: Bool? = nil
+        ) {
+            self.clientId = clientId
+            self.action = action
+            self.tabId = tabId
+            self.gain = gain
+            self.muted = muted
+        }
+    }
+
+    private let lock = NSLock()
+    private let initialConnectionState: BridgeConnectionState
+    private let tabBroadcaster: StreamBroadcaster<[BrowserTab]>
+    private let connectionStateBroadcaster: StreamBroadcaster<BridgeConnectionState>
+
+    private var tabs: [BrowserTab]
+    private var actions: [RecordedAction] = []
+    private var syncRequests = 0
+
+    public init(
+        initialTabs: [BrowserTab] = [],
+        initialConnectionState: BridgeConnectionState = .listening(port: 48921, connectedClients: 0)
+    ) {
+        self.initialConnectionState = initialConnectionState
+        self.tabs = initialTabs
+        self.tabBroadcaster = StreamBroadcaster(initialValue: initialTabs)
+        self.connectionStateBroadcaster = StreamBroadcaster(initialValue: initialConnectionState)
+    }
+
+    deinit {
+        tabBroadcaster.finishAll()
+        connectionStateBroadcaster.finishAll()
+    }
+
+    public var recordedActions: [RecordedAction] {
+        lock.lock()
+        defer { lock.unlock() }
+        return actions
+    }
+
+    public var requestSyncCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return syncRequests
+    }
+
+    public func setSimulatedTabs(_ tabs: [BrowserTab]) {
+        lock.lock()
+        self.tabs = tabs
+        tabBroadcaster.send(tabs)
+        lock.unlock()
+    }
+
+    public func setSimulatedConnectionState(_ state: BridgeConnectionState) {
+        lock.lock()
+        connectionStateBroadcaster.send(state)
+        lock.unlock()
+    }
+
+    public func start() throws {
+        lock.lock()
+        if connectionStateBroadcaster.latestValue == .stopped {
+            let targetState: BridgeConnectionState = if case .stopped = initialConnectionState {
+                .listening(port: 48921, connectedClients: 0)
+            } else {
+                initialConnectionState
+            }
+            connectionStateBroadcaster.send(targetState)
+        }
+        lock.unlock()
+    }
+
+    public func stop() {
+        lock.lock()
+        tabs = []
+        tabBroadcaster.send([])
+        connectionStateBroadcaster.send(.stopped)
+        lock.unlock()
+    }
+
+    public func setTabVolume(clientId: String, tabId: Int, gain: Float) {
+        let clampedGain = GainLimits.clamp(gain)
+        mutateTab(
+            clientId: clientId,
+            tabId: tabId,
+            recorded: RecordedAction(
+                clientId: clientId,
+                action: "setVolume",
+                tabId: tabId,
+                gain: clampedGain,
+                muted: nil
+            )
+        ) { tab in
+            tab.gain = clampedGain
+        }
+    }
+
+    public func setTabMuted(clientId: String, tabId: Int, muted: Bool) {
+        mutateTab(
+            clientId: clientId,
+            tabId: tabId,
+            recorded: RecordedAction(
+                clientId: clientId,
+                action: "setMute",
+                tabId: tabId,
+                gain: nil,
+                muted: muted
+            )
+        ) { tab in
+            tab.isMuted = muted
+        }
+    }
+
+    public func resetTab(clientId: String, tabId: Int) {
+        mutateTab(
+            clientId: clientId,
+            tabId: tabId,
+            recorded: RecordedAction(
+                clientId: clientId,
+                action: "resetTab",
+                tabId: tabId,
+                gain: nil,
+                muted: nil
+            )
+        ) { tab in
+            tab.gain = GainLimits.unity
+            tab.isMuted = false
+            tab.captureState = .idle
+            tab.errorMessage = nil
+        }
+    }
+
+    public func requestSync() {
+        lock.lock()
+        syncRequests += 1
+        lock.unlock()
+    }
+
+    public func tabUpdates() -> AsyncStream<[BrowserTab]> {
+        tabBroadcaster.stream()
+    }
+
+    public func connectionStateUpdates() -> AsyncStream<BridgeConnectionState> {
+        connectionStateBroadcaster.stream()
+    }
+
+    private func mutateTab(
+        clientId: String,
+        tabId: Int,
+        recorded: RecordedAction,
+        transform: (inout BrowserTab) -> Void
+    ) {
+        lock.lock()
+        actions.append(recorded)
+        if let index = tabs.firstIndex(where: { $0.clientId == clientId && $0.tabId == tabId }) {
+            var updated = tabs[index]
+            transform(&updated)
+            tabs[index] = updated
+            tabBroadcaster.send(tabs)
+        }
+        lock.unlock()
+    }
+}
