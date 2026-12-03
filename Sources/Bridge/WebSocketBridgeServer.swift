@@ -4,11 +4,18 @@ import Network
 
 /// Local WebSocket bridge server listening exclusively on `127.0.0.1` for Chromium MV3 extension clients.
 public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Sendable {
+    private struct PendingUpgrade {
+        let originHost: String
+        let createdAt: Date
+    }
+
     private struct ClientSession {
         let id: UUID
         let connection: NWConnection
         let connectedAt: Date = Date()
-        var isReady: Bool = false
+        var isTransportReady: Bool = false
+        var isHandshakeComplete: Bool = false
+        var originHost: String?
         var clientId: String?
         var browserName: String?
         var tabs: [Int: BrowserTab] = [:]
@@ -51,6 +58,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     private var _actualPort: UInt16?
     private var sessions: [UUID: ClientSession] = [:]
     private var clientIndex: [String: UUID] = [:]
+    private var pendingUpgrades: [String: PendingUpgrade] = [:]
     private var pinnedExtensionIDs: Set<String>
 
     /// Creates a bridge server configured to bind on `127.0.0.1` using `port` (or an ephemeral port when `0`).
@@ -126,10 +134,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             let headerToken = headers.first {
                 $0.0.caseInsensitiveCompare("X-MySound-Token") == .orderedSame
             }?.1
-            guard self.validateUpgradeRequest(origin: origin, headerToken: headerToken) else {
+            let upgradeID = UUID().uuidString
+            guard self.validateUpgradeRequest(origin: origin, headerToken: headerToken, upgradeID: upgradeID) else {
                 return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
             }
-            return NWProtocolWebSocket.Response(status: .accept, subprotocol: nil, additionalHeaders: nil)
+            return NWProtocolWebSocket.Response(
+                status: .accept,
+                subprotocol: nil,
+                additionalHeaders: [("X-MySound-Conn", upgradeID)]
+            )
         }
 
         let parameters = NWParameters.tcp
@@ -195,6 +208,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         _actualPort = nil
         sessions.removeAll()
         clientIndex.removeAll()
+        pendingUpgrades.removeAll()
 
         if wasActive {
             connectionStateBroadcaster.send(.stopped)
@@ -327,6 +341,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             _actualPort = nil
             sessions.removeAll()
             clientIndex.removeAll()
+            pendingUpgrades.removeAll()
 
             connectionStateBroadcaster.send(.failed(error.localizedDescription))
             stateLock.unlock()
@@ -350,6 +365,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             _actualPort = nil
             sessions.removeAll()
             clientIndex.removeAll()
+            pendingUpgrades.removeAll()
 
             connectionStateBroadcaster.sendIfChanged(.stopped)
             stateLock.unlock()
@@ -401,11 +417,21 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
                 stateLock.unlock()
                 return
             }
-            session.isReady = true
+            let wsMetadata = session.connection.metadata(definition: NWProtocolWebSocket.definition)
+                as? NWProtocolWebSocket.Metadata
+            let upgradeID = wsMetadata?.additionalServerHeaders?.first {
+                $0.0.caseInsensitiveCompare("X-MySound-Conn") == .orderedSame
+            }?.1
+            guard let upgradeID, let pending = pendingUpgrades.removeValue(forKey: upgradeID) else {
+                stateLock.unlock()
+                cleanupSession(sessionID: sessionID, cancelConnection: true)
+                return
+            }
+            session.originHost = pending.originHost
+            session.isTransportReady = true
             session.lastSeen = Date()
             sessions[sessionID] = session
             let connection = session.connection
-            emitConnectionStateLocked()
             stateLock.unlock()
 
             receiveNextMessage(on: connection, sessionID: sessionID)
@@ -487,9 +513,27 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             var replacedConnection: NWConnection?
 
             stateLock.lock()
-            guard isStarted, var session = sessions[sessionID] else {
+            guard isStarted, var session = sessions[sessionID], session.isTransportReady else {
                 stateLock.unlock()
                 return
+            }
+
+            if pinFirstExtensionOrigin {
+                guard let host = session.originHost else {
+                    stateLock.unlock()
+                    cleanupSession(sessionID: sessionID, cancelConnection: true)
+                    return
+                }
+                if pinnedExtensionIDs.isEmpty {
+                    pinnedExtensionIDs.insert(host)
+                    if let key = pinnedOriginsDefaultsKey {
+                        UserDefaults.standard.set(Array(pinnedExtensionIDs), forKey: key)
+                    }
+                } else if !pinnedExtensionIDs.contains(host) {
+                    stateLock.unlock()
+                    cleanupSession(sessionID: sessionID, cancelConnection: true)
+                    return
+                }
             }
 
             if let previousClientId = session.clientId,
@@ -506,6 +550,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
                 removedTabs = !oldSession.tabs.isEmpty
             }
 
+            session.isHandshakeComplete = true
             session.clientId = clientId
             session.browserName = browserName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ? "Browser"
@@ -533,6 +578,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             stateLock.lock()
             guard isStarted,
                   var session = sessions[sessionID],
+                  session.isHandshakeComplete,
                   let effectiveClientId = session.clientId,
                   effectiveClientId == clientId else {
                 stateLock.unlock()
@@ -560,6 +606,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             stateLock.lock()
             guard isStarted,
                   var session = sessions[sessionID],
+                  session.isHandshakeComplete,
                   let effectiveClientId = session.clientId,
                   effectiveClientId == clientId else {
                 stateLock.unlock()
@@ -587,7 +634,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
         case .pong:
             stateLock.lock()
-            if isStarted, var session = sessions[sessionID] {
+            if isStarted, var session = sessions[sessionID], session.isHandshakeComplete {
                 session.lastSeen = Date()
                 sessions[sessionID] = session
             }
@@ -603,11 +650,15 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             return
         }
 
+        pendingUpgrades = pendingUpgrades.filter {
+            now.timeIntervalSince($0.value.createdAt) <= Self.handshakeTimeoutSeconds
+        }
+
         var expiredSessionIDs: [UUID] = []
         var pingTargets: [(UUID, NWConnection)] = []
 
         for (sessionID, var session) in sessions {
-            if !session.isReady {
+            if !session.isTransportReady || !session.isHandshakeComplete {
                 if now.timeIntervalSince(session.connectedAt) > Self.handshakeTimeoutSeconds {
                     expiredSessionIDs.append(sessionID)
                 }
@@ -638,7 +689,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         }
     }
 
-    private func validateUpgradeRequest(origin: String?, headerToken: String?) -> Bool {
+    private func validateUpgradeRequest(origin: String?, headerToken: String?, upgradeID: String) -> Bool {
         guard Self.isAllowedOrigin(origin, allowedSchemes: allowedOriginSchemes),
               let originHost = Self.extractOriginHost(from: origin) else {
             return false
@@ -652,23 +703,23 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             return false
         }
 
-        let canPinOnUpgrade = authToken == nil || headerToken != nil
+        let now = Date()
         stateLock.lock()
         defer { stateLock.unlock() }
         guard isStarted else { return false }
 
-        if pinFirstExtensionOrigin {
-            if pinnedExtensionIDs.isEmpty {
-                if canPinOnUpgrade {
-                    pinnedExtensionIDs.insert(originHost)
-                    if let key = pinnedOriginsDefaultsKey {
-                        UserDefaults.standard.set(Array(pinnedExtensionIDs), forKey: key)
-                    }
-                }
-            } else if !pinnedExtensionIDs.contains(originHost) {
-                return false
-            }
+        pendingUpgrades = pendingUpgrades.filter {
+            now.timeIntervalSince($0.value.createdAt) <= Self.handshakeTimeoutSeconds
         }
+        guard pendingUpgrades.count < Self.maxConnections * 4 else {
+            return false
+        }
+
+        if pinFirstExtensionOrigin, !pinnedExtensionIDs.isEmpty, !pinnedExtensionIDs.contains(originHost) {
+            return false
+        }
+
+        pendingUpgrades[upgradeID] = PendingUpgrade(originHost: originHost, createdAt: now)
         return true
     }
 
@@ -753,7 +804,8 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         guard isStarted,
               let sessionID = clientIndex[clientId],
               var session = sessions[sessionID],
-              session.isReady else {
+              session.isTransportReady,
+              session.isHandshakeComplete else {
             stateLock.unlock()
             return nil
         }
@@ -778,7 +830,9 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         stateLock.lock()
         defer { stateLock.unlock() }
         guard isStarted else { return [] }
-        return sessions.values.filter(\.isReady).map { ($0.id, $0.connection) }
+        return sessions.values
+            .filter { $0.isTransportReady && $0.isHandshakeComplete }
+            .map { ($0.id, $0.connection) }
     }
 
     private func readyConnection(forClientId clientId: String) -> (sessionID: UUID, connection: NWConnection)? {
@@ -787,7 +841,8 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         guard isStarted,
               let sessionID = clientIndex[clientId],
               let session = sessions[sessionID],
-              session.isReady else {
+              session.isTransportReady,
+              session.isHandshakeComplete else {
             return nil
         }
         return (sessionID, session.connection)
@@ -828,7 +883,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
     private func emitConnectionStateLocked() {
         guard isStarted, let port = _actualPort else { return }
-        let connectedCount = sessions.values.filter(\.isReady).count
+        let connectedCount = sessions.values.filter { $0.isTransportReady && $0.isHandshakeComplete }.count
         connectionStateBroadcaster.sendIfChanged(.listening(port: port, connectedClients: connectedCount))
     }
 

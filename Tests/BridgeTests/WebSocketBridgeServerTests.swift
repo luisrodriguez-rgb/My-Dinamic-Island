@@ -837,4 +837,90 @@ struct WebSocketBridgeServerTests {
             return
         }
     }
+
+    @Test("Combined TOFU pinning + authToken defers pinning and connectedClients until authenticated hello")
+    func combinedTofuPinningAndAuthTokenEnforcement() async throws {
+        let defaultsKey = "mysound.test.combo.\(UUID().uuidString)"
+        defer { UserDefaults.standard.removeObject(forKey: defaultsKey) }
+
+        let server = WebSocketBridgeServer(
+            port: 0,
+            allowedOriginSchemes: ["chrome-extension"],
+            allowedExtensionIDs: nil,
+            pinFirstExtensionOrigin: true,
+            pinnedOriginsDefaultsKey: defaultsKey,
+            authToken: "combo-secret"
+        )
+        try server.start()
+        defer { server.stop() }
+        guard case let .listening(port, _) = try await waitForValue(in: server.connectionStateUpdates(), matching: {
+            if case .listening = $0 { return true }
+            return false
+        }) else {
+            Issue.record("Server failed to listen")
+            return
+        }
+
+        let originA = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        let originB = "chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+
+        // 1. Pre-hello connection (even sending pong) must NOT pin Ext A and must keep connectedClients == 0
+        let preHelloClient = TestWebSocketClient(port: port, origin: originA)
+        defer { preHelloClient.cancel() }
+        try await preHelloClient.connect()
+        try await preHelloClient.send(.pong(timestamp: 1_700_000_000))
+        try await Task.sleep(for: .milliseconds(80))
+        let stateDuringPreHello = try await waitForValue(in: server.connectionStateUpdates()) {
+            if case .listening = $0 { return true }
+            return false
+        }
+        #expect(stateDuringPreHello == .listening(port: port, connectedClients: 0))
+
+        // Failed hello from Ext B (wrong token) must not pin Ext B either
+        let failedHelloB = TestWebSocketClient(port: port, origin: originB)
+        defer { failedHelloB.cancel() }
+        try await failedHelloB.connect()
+        try await failedHelloB.send(.hello(version: 1, clientId: "bad-b", browserName: "Brave", token: "wrong"))
+        var badClosed = false
+        do {
+            _ = try await failedHelloB.receiveServerMessage(timeout: .seconds(2))
+        } catch {
+            badClosed = true
+        }
+        #expect(badClosed)
+
+        // 2. Authenticated hello from Ext A (without custom HTTP upgrade headers) pins Ext A and counts client = 1
+        let authClientA = TestWebSocketClient(port: port, origin: originA)
+        defer { authClientA.cancel() }
+        try await authClientA.connect()
+        try await authClientA.send(
+            .hello(version: 1, clientId: "ext-a-auth", browserName: "Chrome", token: "combo-secret")
+        )
+        let welcomeA = try await authClientA.receiveServerMessage()
+        guard case .welcome = welcomeA else {
+            Issue.record("Expected welcome for authenticated Ext A")
+            return
+        }
+
+        let activeState = try await waitForValue(in: server.connectionStateUpdates()) {
+            $0 == .listening(port: port, connectedClients: 1)
+        }
+        #expect(activeState == .listening(port: port, connectedClients: 1))
+        preHelloClient.cancel()
+
+        // 3. Ext B is now rejected at upgrade even if it carries the valid authToken
+        let blockedClientB = TestWebSocketClient(
+            port: port,
+            origin: originB,
+            extraHeaders: [("X-MySound-Token", "combo-secret")]
+        )
+        defer { blockedClientB.cancel() }
+        var blockedB = false
+        do {
+            try await blockedClientB.connect(timeout: .seconds(2))
+        } catch {
+            blockedB = true
+        }
+        #expect(blockedB)
+    }
 }
