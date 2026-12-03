@@ -1,6 +1,6 @@
 # My-Sound
 
-Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica Liquid Glass integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps y **por pestaña de navegador Chromium** mediante una extensión Manifest V3 + Web Audio API, con controles **Play / Pause / ±10s** por pestaña y salto directo a pestaña.
+Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica Liquid Glass integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps, **por pestaña en Safari** de forma nativa (JXA + Web Audio) y **por pestaña de navegador Chromium** mediante extensión Manifest V3 + Web Audio API, con controles **Play / Pause / ±10s** por pestaña y salto directo a pestaña.
 
 ---
 
@@ -28,7 +28,7 @@ My-Sound está dividido en módulos desacoplados comunicados por protocolos Swif
 | **CAtomicAudio** | `Sources/CAtomicAudio/` | DSP C11 estrictamente *real-time safe* (`_Atomic` lock-free, rampa lineal sin clics, mapeo *interleaved ↔ planar*, offset de entrada para dispositivos combo, soft-clipping `tanh` por encima de `0.85` en zona boost, telemetría de silencio). |
 | **MySoundCore** | `Sources/MySoundCore/` | Modelos `Sendable` (`AudioApp`, `BrowserTab`, `GainLimits`), codificación JSON del protocolo (`ClientMessage`, `ServerMessage`) y contratos `AudioControllerProtocol` / `BridgeServiceProtocol`. |
 | **AudioEngine** | `Sources/AudioEngine/` | `ProcessMonitor` (`kAudioHardwarePropertyProcessObjectList`, resolución del proceso responsable para helpers XPC WebKit vía `responsibility_get_pid_responsible_for_pid`, agrupación por app padre y reinicio tras `kAudioHardwarePropertyServiceRestarted`), `AppTapSession` (`CATapDescription` + Aggregate Device privado + validación Float32 PCM + teardown ordenado) y `CoreAudioController`. |
-| **Bridge** | `Sources/Bridge/` | `WebSocketBridgeServer` en `127.0.0.1:48921` con defensa CSWSH (`Origin`), límites de conexiones/mensajes/pestañas, expiración de handshakes incompletos, comandos multimedia (`togglePlayPause`, `seekBy`, `focusTab`) y `StreamBroadcaster` libre de deadlocks. |
+| **Bridge** | `Sources/Bridge/` | `WebSocketBridgeServer` en `127.0.0.1:48921` con defensa CSWSH (`Origin`), `SafariTabBridge` nativo por pestañas vía JXA (`osascript -l JavaScript` sin extensión externa, detección de permisos de Automatización/JS y Boost Web Audio seguro cuando `AudioContext` está desbloqueado), `CompositeBridgeService` unificador y `StreamBroadcaster` libre de deadlocks. |
 | **UI & MySoundApp** | `Sources/UI/`, `Sources/MySoundApp/` | **Isla Dinámica Liquid Glass** (`LiquidGlassStyle`, `NotchIslandController`, `NotchIslandView`) con desenfoque nativo `NSVisualEffectView`, animación *spring* en dos fases, cursores `pointingHand` en controles interactivos, atajo global **`⌃⌥M`** vía Carbon (`GlobalHotKeyManager`, sin permisos de Accesibilidad), menú contextual con clic derecho en barra de menú, controles multimedia inline por pestaña, tira **Now Playing** multi-pestaña, subtítulos por dominio y `SafeFaviconImage` anti-SSRF. |
 | **Extensión MV3** | `browser-extension/` | Service Worker (`background.ts`), content script multi-frame (`content.ts` para control `0%–100%` en 0 clics incluso en flujos WebRTC como Meet y detección inteligente `isControllableMediaDescriptor`), documento Offscreen (`offscreen.ts` con `AudioContext` + `GainNode` + `WaveShaperNode` y rasterización PNG de favicons) y popup de activación (`popup.html`). |
 
@@ -87,6 +87,14 @@ Luego cárgala (o recárgala tras recompilar) en Chrome / Arc / Brave / Edge:
 2. Activa **Modo de desarrollador** (esquina superior derecha).
 3. Haz clic en **Cargar descomprimida** (*Load unpacked*) y selecciona `browser-extension/dist/` (si ya estaba cargada, pulsa el botón **Actualizar / Reload ↻** en la tarjeta de My-Sound).
 
+### 3. Control Individual por Pestaña en Safari (Sin extensión)
+
+Safari permite controlar volumen (`0%–200%`), silenciar, pausar/reanudar, adelantar/retroceder `±10s` y enfocar cada pestaña por separado de manera nativa desde `SafariTabBridge`:
+1. En **Safari → Ajustes → Avanzado**, activa **Mostrar funciones para desarrolladores web**.
+2. En la barra de menú de Safari, abre **Desarrollo → Permitir JavaScript desde Eventos Apple**.
+3. Cuando macOS pregunte **«My-Sound quiere controlar Safari»**, pulsa **Permitir** (o habilítalo en **Ajustes del Sistema → Privacidad y Seguridad → Automatización**).
+4. Para amplificar una pestaña de Safari por encima de `100%` (Boost `101%–200%`), Safari exige que la pestaña haya tenido al menos una interacción (`AudioContext` desbloqueado); si aparece el aviso *«Boost >100%: clic en pestaña»*, haz un clic breve dentro de esa pestaña y el volumen subirá automáticamente sin cortar el audio mientras tanto.
+
 ---
 
 ## Uso y Controles
@@ -100,7 +108,7 @@ Luego cárgala (o recárgala tras recompilar) en Chrome / Arc / Brave / Edge:
   - **`101%` – `200%` (Boost — 1 clic la primera vez)**: Chrome exige activar `tabCapture` una vez desde el ícono de My-Sound en la barra del navegador cuando subes por encima de `100%`.
 - **Subtítulos e íconos limpios (Safari, Meet y apps)**:
   - Las pestañas muestran su dominio limpio (`youtube.com`, `meet.google.com`) e íconos rasterizados en PNG sin badges repetitivos.
-  - En **Safari**, los procesos auxiliares `com.apple.WebKit.*` resuelven su PID responsable real para mostrar el ícono y nombre de Safari sin afectar a apps independientes como Mail o Notas.
+  - En **Safari**, cada pestaña multimedia aparece por separado en la sección **Pestañas del Navegador**, mientras los procesos auxiliares `com.apple.WebKit.*` resuelven su PID responsable real en la sección de aplicaciones sin afectar a Mail o Notas.
 - **Sliders (`0%` – `200%`)**:
   - `0%` – `100%` (azul): atenuación lineal con paso directo transparente en `100%` (y *detent* magnético entre `97%` y `103%`).
   - `101%` – `200%` (naranja): zona *boost* con soft-clipper `tanh` suave a partir de `0.85` para evitar saturación digital áspera.
