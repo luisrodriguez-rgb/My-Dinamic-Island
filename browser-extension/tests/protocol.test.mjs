@@ -1,0 +1,282 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import {
+  clampGain,
+  computeEffectiveGain,
+  detectBrowserName,
+  isCapturableTabUrl,
+  isGestureRequiredError,
+  mergeWireTabs,
+  nextBackoffMs,
+  parseServerMessage,
+  shouldTrackTab,
+} from "../dist/gainLogic.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const distDir = path.resolve(__dirname, "../dist");
+
+test("clampGain clamps values to [0.0, 2.0] and handles non-finite inputs", () => {
+  assert.equal(clampGain(-0.5), 0.0);
+  assert.equal(clampGain(0.0), 0.0);
+  assert.equal(clampGain(0.65), 0.65);
+  assert.equal(clampGain(1.0), 1.0);
+  assert.equal(clampGain(1.85), 1.85);
+  assert.equal(clampGain(2.0), 2.0);
+  assert.equal(clampGain(3.7), 2.0);
+  assert.equal(clampGain(Number.NaN), 1.0);
+  assert.equal(clampGain(Number.POSITIVE_INFINITY), 1.0);
+  assert.equal(clampGain(Number.NEGATIVE_INFINITY), 1.0);
+});
+
+test("computeEffectiveGain zeroes gain when muted", () => {
+  assert.equal(computeEffectiveGain(1.6, true), 0.0);
+  assert.equal(computeEffectiveGain(1.6, false), 1.6);
+  assert.equal(computeEffectiveGain(4.0, false), 2.0);
+});
+
+test("nextBackoffMs returns 1s, 2s, 4s, 8s capped at 15s", () => {
+  assert.equal(nextBackoffMs(-2), 1000);
+  assert.equal(nextBackoffMs(Number.NaN), 1000);
+  assert.equal(nextBackoffMs(0), 1000);
+  assert.equal(nextBackoffMs(1), 2000);
+  assert.equal(nextBackoffMs(2), 4000);
+  assert.equal(nextBackoffMs(3), 8000);
+  assert.equal(nextBackoffMs(4), 15000);
+  assert.equal(nextBackoffMs(12), 15000);
+});
+
+test("shouldTrackTab tracks audible tabs and active/pending/modified records", () => {
+  assert.equal(shouldTrackTab({ audible: true }), true);
+  assert.equal(shouldTrackTab({ audible: false }), false);
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: false, captureState: "idle", errorMessage: null }
+    ),
+    false
+  );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: false, captureState: "active", errorMessage: null }
+    ),
+    true
+  );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: false, captureState: "needsActivation", errorMessage: "Click popup" }
+    ),
+    true
+  );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: false, captureState: "error", errorMessage: "Blocked" }
+    ),
+    true
+  );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: true, captureState: "idle", errorMessage: null }
+    ),
+    true
+  );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.35, muted: false, captureState: "idle", errorMessage: null }
+    ),
+    true
+  );
+});
+
+test("mergeWireTabs merges metadata, state, fallbacks, and sorts deterministically", () => {
+  const tabs = [
+    {
+      id: 20,
+      windowId: 2,
+      title: "   ",
+      url: "https://music.example.com",
+      audible: true,
+      mutedInfo: { muted: true },
+    },
+    {
+      id: 10,
+      windowId: 1,
+      title: "YouTube - Lo-Fi",
+      url: "https://www.youtube.com/watch?v=abc",
+      favIconUrl: "https://www.youtube.com/favicon.ico",
+      audible: false,
+      mutedInfo: { muted: false },
+    },
+    {
+      id: 5,
+      windowId: 1,
+      title: "Silent Tab",
+      url: "https://example.com",
+      audible: false,
+    },
+    {
+      id: undefined,
+      windowId: 1,
+      title: "Invalid",
+      audible: true,
+    },
+  ];
+
+  const states = new Map([
+    [
+      10,
+      {
+        gain: 2.5,
+        muted: false,
+        captureState: "active",
+        errorMessage: null,
+      },
+    ],
+  ]);
+
+  const merged = mergeWireTabs(tabs, states);
+  assert.deepEqual(merged, [
+    {
+      tabId: 10,
+      windowId: 1,
+      title: "YouTube - Lo-Fi",
+      url: "https://www.youtube.com/watch?v=abc",
+      favIconUrl: "https://www.youtube.com/favicon.ico",
+      audible: false,
+      gain: 2.0,
+      muted: false,
+      captureState: "active",
+      errorMessage: null,
+    },
+    {
+      tabId: 20,
+      windowId: 2,
+      title: "https://music.example.com",
+      url: "https://music.example.com",
+      favIconUrl: null,
+      audible: true,
+      gain: 1.0,
+      muted: true,
+      captureState: "idle",
+      errorMessage: null,
+    },
+  ]);
+});
+
+test("parseServerMessage parses valid protocol frames and rejects malformed payloads", () => {
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ type: "welcome", version: 1, serverName: "My-Sound" })),
+    { type: "welcome", version: 1, serverName: "My-Sound" }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "setVolume", tabId: 123, gain: 0.4 })),
+    { action: "setVolume", tabId: 123, gain: 0.4 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "setVolume", tabId: 123, gain: 9.0 })),
+    { action: "setVolume", tabId: 123, gain: 2.0 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "setMute", tabId: 123, muted: true })),
+    { action: "setMute", tabId: 123, muted: true }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "resetTab", tabId: 123 })),
+    { action: "resetTab", tabId: 123 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "requestSync" })),
+    { action: "requestSync" }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "ping", timestamp: 1700000000 })),
+    { action: "ping", timestamp: 1700000000 }
+  );
+
+  assert.equal(parseServerMessage(""), null);
+  assert.equal(parseServerMessage("not json"), null);
+  assert.equal(parseServerMessage("[]"), null);
+  assert.equal(parseServerMessage("null"), null);
+  assert.equal(parseServerMessage(JSON.stringify({ action: "unknown" })), null);
+  assert.equal(parseServerMessage(JSON.stringify({ action: "setVolume", tabId: 1.5, gain: 1 })), null);
+  assert.equal(parseServerMessage(JSON.stringify({ action: "setVolume", tabId: 1, gain: "1.0" })), null);
+  assert.equal(parseServerMessage(JSON.stringify({ action: "setMute", tabId: 1, muted: "yes" })), null);
+});
+
+test("detectBrowserName, isGestureRequiredError, and isCapturableTabUrl identify environments", () => {
+  assert.equal(
+    detectBrowserName(
+      "Mozilla/5.0 AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0"
+    ),
+    "Edge"
+  );
+  assert.equal(
+    detectBrowserName("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36", [{ brand: "Brave" }]),
+    "Brave"
+  );
+  assert.equal(
+    detectBrowserName("Mozilla/5.0 Chrome/131.0.0.0 Safari/537.36"),
+    "Chrome"
+  );
+
+  assert.equal(
+    isGestureRequiredError(
+      new Error("Extension has not been invoked for the current page (see activeTab permission).")
+    ),
+    true
+  );
+  assert.equal(isGestureRequiredError(new Error("Cannot capture chrome:// page")), false);
+
+  assert.equal(isCapturableTabUrl("https://www.youtube.com/watch?v=123"), true);
+  assert.equal(isCapturableTabUrl("chrome://extensions"), false);
+  assert.equal(isCapturableTabUrl("about:blank"), false);
+});
+
+test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG icons", () => {
+  const manifest = JSON.parse(readFileSync(path.join(distDir, "manifest.json"), "utf8"));
+  assert.equal(manifest.manifest_version, 3);
+  assert.equal(manifest.background.service_worker, "background.js");
+
+  for (const filename of [
+    "background.js",
+    "offscreen.js",
+    "popup.js",
+    "offscreen.html",
+    "popup.html",
+  ]) {
+    const content = readFileSync(path.join(distDir, filename), "utf8");
+    assert.ok(content.length > 0, `${filename} should be non-empty`);
+  }
+
+  const popupHtml = readFileSync(path.join(distDir, "popup.html"), "utf8");
+  assert.ok(popupHtml.includes("Activar control en esta pestaña"));
+  assert.ok(popupHtml.includes("ws://127.0.0.1:48921"));
+
+  for (const size of [16, 32, 48, 128]) {
+    const png = readFileSync(path.join(distDir, "icons", `icon${size}.png`));
+    assert.deepEqual(
+      png.subarray(0, 8),
+      Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+      `icon${size}.png must start with PNG signature`
+    );
+    assert.equal(png.subarray(12, 16).toString("ascii"), "IHDR");
+    assert.equal(png.readUInt32BE(16), size);
+    assert.equal(png.readUInt32BE(20), size);
+    assert.equal(png[24], 8);
+    assert.equal(png[25], 6);
+  }
+});

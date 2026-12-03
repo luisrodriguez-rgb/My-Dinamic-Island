@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>My-Sound Tab Bridge</title>
+    <style>
+      :root {
+        color-scheme: light dark;
+        --bg: #f6f7f9;
+        --card-bg: #ffffff;
+        --border: #e2e6ee;
+        --text: #111827;
+        --muted: #5b6475;
+        --accent: #1d4ed8;
+        --accent-hover: #1e40af;
+        --ok-bg: #dcfce7;
+        --ok-text: #166534;
+        --warn-bg: #fef3c7;
+        --warn-text: #92400e;
+        --err-bg: #fee2e2;
+        --err-text: #991b1b;
+        --idle-bg: #e5e7eb;
+        --idle-text: #374151;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #111318;
+          --card-bg: #1b1f27;
+          --border: #2c3340;
+          --text: #f3f4f6;
+          --muted: #9ca3af;
+          --accent: #3b82f6;
+          --accent-hover: #2563eb;
+          --ok-bg: rgba(34, 197, 94, 0.16);
+          --ok-text: #86efac;
+          --warn-bg: rgba(245, 158, 11, 0.18);
+          --warn-text: #fcd34d;
+          --err-bg: rgba(239, 68, 68, 0.18);
+          --err-text: #fca5a5;
+          --idle-bg: #2a313d;
+          --idle-text: #d1d5db;
+        }
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        width: 328px;
+        padding: 14px;
+        font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
+        font-size: 13px;
+        line-height: 1.4;
+        background: var(--bg);
+        color: var(--text);
+      }
+
+      .header {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-bottom: 12px;
+      }
+
+      .brand {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-weight: 700;
+        font-size: 14px;
+      }
+
+      .brand-dot {
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        background: linear-gradient(135deg, #1d4ed8, #cc0000);
+        flex-shrink: 0;
+      }
+
+      .pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        padding: 2px 8px;
+        border-radius: 999px;
+        font-size: 11px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+
+      .pill.ok {
+        background: var(--ok-bg);
+        color: var(--ok-text);
+      }
+
+      .pill.warn {
+        background: var(--warn-bg);
+        color: var(--warn-text);
+      }
+
+      .pill.err {
+        background: var(--err-bg);
+        color: var(--err-text);
+      }
+
+      .pill.idle {
+        background: var(--idle-bg);
+        color: var(--idle-text);
+      }
+
+      .card {
+        background: var(--card-bg);
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        padding: 11px 12px;
+        margin-bottom: 10px;
+      }
+
+      .meta-row {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .meta-row + .meta-row {
+        margin-top: 6px;
+      }
+
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+        color: var(--text);
+      }
+
+      .tab-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 6px;
+      }
+
+      .section-label {
+        font-size: 11px;
+        font-weight: 600;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: var(--muted);
+      }
+
+      .tab-title {
+        font-weight: 600;
+        font-size: 13px;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        margin-bottom: 4px;
+      }
+
+      .tab-sub {
+        font-size: 12px;
+        color: var(--muted);
+      }
+
+      .error-box {
+        margin-top: 8px;
+        padding: 7px 9px;
+        border-radius: 7px;
+        background: var(--err-bg);
+        color: var(--err-text);
+        font-size: 12px;
+      }
+
+      .hidden {
+        display: none;
+      }
+
+      button {
+        width: 100%;
+        border: none;
+        border-radius: 8px;
+        padding: 9px 12px;
+        font-size: 13px;
+        font-weight: 600;
+        font-family: inherit;
+        cursor: pointer;
+        background: var(--accent);
+        color: #ffffff;
+        transition: background-color 120ms ease, opacity 120ms ease;
+      }
+
+      button:hover:not(:disabled) {
+        background: var(--accent-hover);
+      }
+
+      button:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+
+      .hint {
+        margin-top: 8px;
+        font-size: 11px;
+        color: var(--muted);
+        text-align: center;
+      }
+    </style>
+  </head>
+  <body>
+    <header class="header">
+      <div class="brand">
+        <span class="brand-dot" aria-hidden="true"></span>
+        <span>My-Sound</span>
+      </div>
+      <span id="connection-pill" class="pill idle">Desconectado</span>
+    </header>
+
+    <section class="card">
+      <div class="meta-row">
+        <span>Puente local</span>
+        <span id="endpoint-text" class="mono">ws://127.0.0.1:48921</span>
+      </div>
+      <div class="meta-row">
+        <span>Pestañas capturadas</span>
+        <strong id="captured-count">0</strong>
+      </div>
+      <div class="meta-row">
+        <span>Pestañas con audio</span>
+        <strong id="audible-count">0</strong>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="tab-header">
+        <span class="section-label">Pestaña actual</span>
+        <span id="tab-state-pill" class="pill idle">Inactiva</span>
+      </div>
+      <div id="tab-title" class="tab-title">Cargando pestaña…</div>
+      <div id="tab-metrics" class="tab-sub">Volumen: 100%</div>
+      <div id="tab-error" class="error-box hidden"></div>
+    </section>
+
+    <button id="activate-btn" type="button">Activar control en esta pestaña</button>
+    <p id="hint-text" class="hint">
+      Permite ajustar volumen y boost hasta 200% desde el mezclador de macOS.
+    </p>
+
+    <script src="popup.js"></script>
+  </body>
+</html>
