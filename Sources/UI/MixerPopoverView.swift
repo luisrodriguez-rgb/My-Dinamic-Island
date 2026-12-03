@@ -241,12 +241,6 @@ public struct MixerPopoverView: View {
                             onToggleMute: {
                                 viewModel.toggleTabMute(tab: tab)
                             },
-                            onTogglePlayPause: {
-                                viewModel.toggleTabPlayPause(tab: tab)
-                            },
-                            onSeekBy: { delta in
-                                viewModel.seekTab(tab: tab, deltaSeconds: delta)
-                            },
                             onFocusTab: {
                                 viewModel.focusTab(tab: tab)
                             }

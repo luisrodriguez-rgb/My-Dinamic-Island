@@ -451,4 +451,35 @@ struct MixerViewModelTests {
 
         viewModel.stop()
     }
+
+    @Test("resetPinnedExtensions forwards to bridge and preserves supportsBoost + cleanTitle metadata")
+    func resetPinnedExtensionsAndCorsCleanTitle() async {
+        let corsTab = BrowserTab(
+            clientId: "safari-apple-events",
+            browserName: "Safari",
+            tabId: 88,
+            title: "(8) Amiga Mía - YouTube",
+            url: "https://www.youtube.com/watch?v=88",
+            audible: true,
+            supportsBoost: false
+        )
+        let audio = MockAudioController(initialApps: MockAudioController.sampleApps)
+        let bridge = MockBridgeService(
+            initialTabs: [corsTab],
+            initialConnectionState: .listening(port: 48921, connectedClients: 0),
+            initialSafariStatus: .connected(tabCount: 1)
+        )
+        let viewModel = MixerViewModel(audioController: audio, bridgeService: bridge)
+        viewModel.start()
+
+        let ready = await waitUntil { viewModel.tabs.count == 1 }
+        #expect(ready)
+        #expect(viewModel.tabs[0].supportsBoost == false)
+        #expect(viewModel.tabs[0].cleanTitle == "Amiga Mía - YouTube")
+
+        viewModel.resetPinnedExtensions()
+        #expect(bridge.resetPinnedExtensionsCount == 1)
+
+        viewModel.stop()
+    }
 }

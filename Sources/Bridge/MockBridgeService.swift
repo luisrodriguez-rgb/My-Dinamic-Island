@@ -37,6 +37,7 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     private var tabs: [BrowserTab]
     private var actions: [RecordedAction] = []
     private var syncRequests = 0
+    private var resetPinnedCount = 0
 
     public init(
         initialTabs: [BrowserTab] = [],
@@ -66,6 +67,12 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
         lock.lock()
         defer { lock.unlock() }
         return syncRequests
+    }
+
+    public var resetPinnedExtensionsCount: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return resetPinnedCount
     }
 
     public func setSimulatedTabs(_ tabs: [BrowserTab]) {
@@ -199,6 +206,12 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     public func requestSync() {
         lock.lock()
         syncRequests += 1
+        lock.unlock()
+    }
+
+    public func resetPinnedExtensions() {
+        lock.lock()
+        resetPinnedCount += 1
         lock.unlock()
     }
 

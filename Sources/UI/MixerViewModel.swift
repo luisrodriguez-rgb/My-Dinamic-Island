@@ -294,6 +294,11 @@ public final class MixerViewModel {
         bridgeService.requestSync()
     }
 
+    /// Clears persisted TOFU extension pinning so another Chromium extension profile can pair.
+    public func resetPinnedExtensions() {
+        bridgeService.resetPinnedExtensions()
+    }
+
     /// Returns a cached application icon (downscaled to `48×48`) for the given `AudioApp`, if available.
     public func appIcon(for app: AudioApp) -> NSImage? {
         if let cached = iconCache[app.id] {
