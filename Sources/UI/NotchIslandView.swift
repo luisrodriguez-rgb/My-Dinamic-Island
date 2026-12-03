@@ -69,11 +69,17 @@ public struct NotchIslandView: View {
         let nonScrollHeight = nonScrollExpandedHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
         let maxBudget = min(290, max(72, 540 - nonScrollHeight))
 
+        let safariBannerHeight: CGFloat = {
+            switch viewModel.safariStatus {
+            case .needsJavaScriptPermission, .needsAutomationPermission: return 62
+            case .inactive, .connected: return 0
+            }
+        }()
         let appsBlock: CGFloat = 18 + (viewModel.apps.isEmpty ? 54 : CGFloat(viewModel.apps.count) * 48)
         let tabsRowsHeight: CGFloat = viewModel.tabs.reduce(0) { partial, tab in
             partial + (tab.supportsPlaybackControls ? 86 : 48)
         }
-        let tabsBlock: CGFloat = 18 + (viewModel.tabs.isEmpty ? 54 : tabsRowsHeight)
+        let tabsBlock: CGFloat = 18 + safariBannerHeight + (viewModel.tabs.isEmpty ? 54 : tabsRowsHeight)
         let total = appsBlock + tabsBlock + 30
         return min(maxBudget, max(72, total))
     }
@@ -395,24 +401,7 @@ public struct NotchIslandView: View {
     }
 
     private var bridgeStatusAppearance: (label: String, dotColor: Color, helpText: String) {
-        switch viewModel.bridgeState {
-        case .listening(let port, let connectedClients) where connectedClients > 0:
-            return (
-                "Extensión activa",
-                .green,
-                "Extensión conectada en 127.0.0.1:\(port) (\(connectedClients) cliente(s))."
-            )
-        case .listening(let port, _):
-            return (
-                "Sin extensión",
-                .orange,
-                "Esperando extensión Chromium en ws://127.0.0.1:\(port)."
-            )
-        case .stopped:
-            return ("Puente detenido", .secondary, "El servidor WebSocket está detenido.")
-        case .failed(let reason):
-            return ("Error", .red, reason)
-        }
+        resolveBridgeStatusAppearance(bridgeState: viewModel.bridgeState, safariStatus: viewModel.safariStatus)
     }
 
     // MARK: - Media Control Hero Strip
@@ -648,6 +637,12 @@ public struct NotchIslandView: View {
     private var tabsSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             sectionHeader(title: "Pestañas del Navegador", count: viewModel.tabs.count, systemImage: "globe")
+
+            SafariPermissionBanner(
+                safariStatus: viewModel.safariStatus,
+                onRetry: { viewModel.refresh() },
+                onOpenAutomationSettings: { viewModel.openAutomationPermissions() }
+            )
 
             if viewModel.tabs.isEmpty {
                 emptyStateCard(

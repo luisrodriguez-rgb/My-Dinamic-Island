@@ -274,6 +274,12 @@ struct MixerViewModelTests {
         }
         #expect(grantedPropagated)
 
+        bridge.setSimulatedSafariStatus(.needsJavaScriptPermission)
+        let safariPropagated = await waitUntil {
+            viewModel.safariStatus == .needsJavaScriptPermission
+        }
+        #expect(safariPropagated)
+
         viewModel.stop()
     }
 

@@ -11,6 +11,7 @@ public final class MixerViewModel {
     public private(set) var tabs: [BrowserTab] = []
     public private(set) var permissionStatus: AudioPermissionStatus = .unknown
     public private(set) var bridgeState: BridgeConnectionState = .stopped
+    public private(set) var safariStatus: SafariBridgeStatus = .inactive
     public private(set) var startupError: String?
     public var selectedMediaTabID: String?
 
@@ -25,6 +26,9 @@ public final class MixerViewModel {
     )
     private static let screenCaptureFallbackURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    )
+    private static let automationSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation"
     )
 
     public init(
@@ -111,6 +115,7 @@ public final class MixerViewModel {
         let permissionStream = audioController.permissionStatusUpdates()
         let tabStream = bridgeService.tabUpdates()
         let connectionStream = bridgeService.connectionStateUpdates()
+        let safariStream = bridgeService.safariStatusUpdates()
 
         var errors: [String] = []
         do {
@@ -156,6 +161,12 @@ public final class MixerViewModel {
                 for await state in connectionStream {
                     guard !Task.isCancelled else { break }
                     self?.bridgeState = state
+                }
+            },
+            Task { [weak self] in
+                for await sStatus in safariStream {
+                    guard !Task.isCancelled else { break }
+                    self?.safariStatus = sStatus
                 }
             }
         ]
@@ -301,6 +312,13 @@ public final class MixerViewModel {
         }
         if let fallbackURL = Self.screenCaptureFallbackURL {
             _ = NSWorkspace.shared.open(fallbackURL)
+        }
+    }
+
+    /// Opens macOS System Settings directly to the Automation privacy pane (Safari Apple Events).
+    public func openAutomationPermissions() {
+        if let url = Self.automationSettingsURL {
+            _ = NSWorkspace.shared.open(url)
         }
     }
 

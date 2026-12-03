@@ -125,32 +125,7 @@ public struct MixerPopoverView: View {
     }
 
     private var bridgeStatusAppearance: (label: String, dotColor: Color, helpText: String) {
-        switch viewModel.bridgeState {
-        case .listening(let port, let connectedClients) where connectedClients > 0:
-            return (
-                "Extensión conectada",
-                .green,
-                "Extensión conectada por WebSocket en 127.0.0.1:\(port) (\(connectedClients) cliente(s))."
-            )
-        case .listening(let port, _):
-            return (
-                "Esperando extensión",
-                .orange,
-                "Servidor WebSocket escuchando en ws://127.0.0.1:\(port)."
-            )
-        case .stopped:
-            return (
-                "Esperando extensión",
-                .secondary,
-                "El servidor WebSocket está detenido."
-            )
-        case .failed(let reason):
-            return (
-                "Error de puente",
-                .red,
-                reason
-            )
-        }
+        resolveBridgeStatusAppearance(bridgeState: viewModel.bridgeState, safariStatus: viewModel.safariStatus)
     }
 
     // MARK: - Banners
@@ -244,6 +219,12 @@ public struct MixerPopoverView: View {
                 title: "Pestañas del Navegador",
                 count: viewModel.tabs.count,
                 systemImage: "globe"
+            )
+
+            SafariPermissionBanner(
+                safariStatus: viewModel.safariStatus,
+                onRetry: { viewModel.refresh() },
+                onOpenAutomationSettings: { viewModel.openAutomationPermissions() }
             )
 
             if viewModel.tabs.isEmpty {

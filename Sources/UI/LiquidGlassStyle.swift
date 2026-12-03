@@ -1,4 +1,5 @@
 import AppKit
+import MySoundCore
 import SwiftUI
 
 /// Native AppKit behind-window blur backing for Apple Liquid Glass surfaces.
@@ -368,5 +369,104 @@ public struct GlassCardModifier: ViewModifier {
 public extension View {
     func glassCard(cornerRadius: CGFloat = 11, isHighlighted: Bool = false) -> some View {
         modifier(GlassCardModifier(cornerRadius: cornerRadius, isHighlighted: isHighlighted))
+    }
+}
+
+/// Shared status appearance descriptor for both the Dynamic Island and menu bar popover.
+internal func resolveBridgeStatusAppearance(
+    bridgeState: BridgeConnectionState,
+    safariStatus: SafariBridgeStatus
+) -> (label: String, dotColor: Color, helpText: String) {
+    let safariConnected: Bool = {
+        if case .connected = safariStatus { return true }
+        return false
+    }()
+
+    switch bridgeState {
+    case .listening(let port, let connectedClients) where connectedClients > 0:
+        return (
+            safariConnected ? "Extensión + Safari" : "Extensión activa",
+            .green,
+            safariConnected
+                ? "Extensión conectada en 127.0.0.1:\(port) y control por pestañas de Safari activo."
+                : "Extensión conectada en 127.0.0.1:\(port) (\(connectedClients) cliente(s))."
+        )
+    case .listening(let port, _):
+        if safariConnected {
+            return (
+                "Safari activo",
+                .green,
+                "Control nativo por pestañas de Safari activo. Esperando extensión Chromium en ws://127.0.0.1:\(port)."
+            )
+        }
+        return (
+            "Sin extensión",
+            .orange,
+            "Esperando extensión Chromium en ws://127.0.0.1:\(port)."
+        )
+    case .stopped:
+        return ("Puente detenido", .secondary, "El servidor WebSocket está detenido.")
+    case .failed(let reason):
+        return ("Error", .red, reason)
+    }
+}
+
+/// Actionable banner displayed when Safari requires Apple Events or JavaScript permission.
+internal struct SafariPermissionBanner: View {
+    let safariStatus: SafariBridgeStatus
+    let onRetry: () -> Void
+    let onOpenAutomationSettings: () -> Void
+
+    var body: some View {
+        switch safariStatus {
+        case .needsJavaScriptPermission:
+            HStack(spacing: 8) {
+                Image(systemName: "safari.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.cyan)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Control por pestaña en Safari")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("En Safari activa: Desarrollo → Permitir JavaScript desde Eventos Apple.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button("Reintentar", action: onRetry)
+                    .buttonStyle(GlassPillButtonStyle())
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .glassCard(cornerRadius: 10, isHighlighted: true)
+
+        case .needsAutomationPermission:
+            HStack(spacing: 8) {
+                Image(systemName: "hand.raised.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.orange)
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text("Permiso de Automatización para Safari")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("Habilita My-Sound → Safari en Ajustes del Sistema → Automatización.")
+                        .font(.system(size: 9.5))
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 4)
+                Button("Abrir Ajustes", action: onOpenAutomationSettings)
+                    .buttonStyle(GlassPillButtonStyle())
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .glassCard(cornerRadius: 10, isHighlighted: true)
+
+        case .inactive, .connected:
+            EmptyView()
+        }
     }
 }
