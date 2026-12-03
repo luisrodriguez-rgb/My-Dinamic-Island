@@ -30,8 +30,9 @@ chmod +x "$MACOS_DIR/MySoundApp"
 cp "$ROOT_DIR/Resources/Info.plist" "$CONTENTS_DIR/Info.plist"
 printf 'APPL????' > "$CONTENTS_DIR/PkgInfo"
 
+CODESIGN_IDENTITY="${CODESIGN_IDENTITY:--}"
 plutil -lint "$CONTENTS_DIR/Info.plist"
-codesign --force --deep --sign - "$APP_DIR"
+codesign --force --deep --sign "$CODESIGN_IDENTITY" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 echo "Successfully packaged: $APP_DIR"
