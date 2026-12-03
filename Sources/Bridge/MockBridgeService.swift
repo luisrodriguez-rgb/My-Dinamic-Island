@@ -9,19 +9,22 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
         public let tabId: Int
         public let gain: Float?
         public let muted: Bool?
+        public let deltaSeconds: Double?
 
         public init(
             clientId: String,
             action: String,
             tabId: Int,
             gain: Float? = nil,
-            muted: Bool? = nil
+            muted: Bool? = nil,
+            deltaSeconds: Double? = nil
         ) {
             self.clientId = clientId
             self.action = action
             self.tabId = tabId
             self.gain = gain
             self.muted = muted
+            self.deltaSeconds = deltaSeconds
         }
     }
 
@@ -145,6 +148,45 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
             tab.captureState = .idle
             tab.errorMessage = nil
         }
+    }
+
+    public func toggleTabPlayPause(clientId: String, tabId: Int) {
+        mutateTab(
+            clientId: clientId,
+            tabId: tabId,
+            recorded: RecordedAction(
+                clientId: clientId,
+                action: "togglePlayPause",
+                tabId: tabId
+            )
+        ) { tab in
+            tab.isPlaying = !(tab.isPlaying ?? true)
+        }
+    }
+
+    public func seekTab(clientId: String, tabId: Int, deltaSeconds: Double) {
+        let clamped = ServerMessage.clampedSeekDelta(deltaSeconds)
+        mutateTab(
+            clientId: clientId,
+            tabId: tabId,
+            recorded: RecordedAction(
+                clientId: clientId,
+                action: "seekBy",
+                tabId: tabId,
+                deltaSeconds: clamped
+            )
+        ) { tab in
+            if let current = tab.currentTime {
+                let maxDuration = tab.duration ?? .greatestFiniteMagnitude
+                tab.currentTime = min(maxDuration, max(0, current + clamped))
+            }
+        }
+    }
+
+    public func focusTab(clientId: String, tabId: Int) {
+        lock.lock()
+        actions.append(RecordedAction(clientId: clientId, action: "focusTab", tabId: tabId))
+        lock.unlock()
     }
 
     public func requestSync() {

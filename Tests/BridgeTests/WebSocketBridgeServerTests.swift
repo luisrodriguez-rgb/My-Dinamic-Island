@@ -387,6 +387,14 @@ struct WebSocketBridgeServerTests {
         }
         #expect(optimisticTabs.count == 1)
 
+        server.toggleTabPlayPause(clientId: clientId, tabId: 123)
+        server.seekTab(clientId: clientId, tabId: 123, deltaSeconds: 10.0)
+        server.focusTab(clientId: clientId, tabId: 123)
+
+        #expect(try await client.receiveServerMessage() == .togglePlayPause(tabId: 123))
+        #expect(try await client.receiveServerMessage() == .seekBy(tabId: 123, deltaSeconds: 10.0))
+        #expect(try await client.receiveServerMessage() == .focusTab(tabId: 123))
+
         client.cancel()
 
         let clearedTabs = try await waitForValue(in: server.tabUpdates()) { $0.isEmpty }

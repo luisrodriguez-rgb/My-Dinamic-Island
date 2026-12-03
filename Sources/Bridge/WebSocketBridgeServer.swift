@@ -213,6 +213,30 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         send(.resetTab(tabId: tabId), on: target.connection, sessionID: target.sessionID)
     }
 
+    /// Sends a `togglePlayPause` command to play or pause media inside the matching browser tab.
+    public func toggleTabPlayPause(clientId: String, tabId: Int) {
+        let target = updateSessionTab(clientId: clientId, tabId: tabId) { tab in
+            if let isPlaying = tab.isPlaying {
+                tab.isPlaying = !isPlaying
+            }
+        }
+        guard let target else { return }
+        send(.togglePlayPause(tabId: tabId), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Sends a `seekBy` command to skip backward or forward inside the matching browser tab.
+    public func seekTab(clientId: String, tabId: Int, deltaSeconds: Double) {
+        let clamped = ServerMessage.clampedSeekDelta(deltaSeconds)
+        guard let target = readyConnection(forClientId: clientId) else { return }
+        send(.seekBy(tabId: tabId, deltaSeconds: clamped), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Sends a `focusTab` command to activate and bring the matching browser tab/window to front.
+    public func focusTab(clientId: String, tabId: Int) {
+        guard let target = readyConnection(forClientId: clientId) else { return }
+        send(.focusTab(tabId: tabId), on: target.connection, sessionID: target.sessionID)
+    }
+
     /// Broadcasts `requestSync` to all ready client connections.
     public func requestSync() {
         let targets = activeReadyConnections()
@@ -623,6 +647,18 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         defer { stateLock.unlock() }
         guard isStarted else { return [] }
         return sessions.values.filter(\.isReady).map { ($0.id, $0.connection) }
+    }
+
+    private func readyConnection(forClientId clientId: String) -> (sessionID: UUID, connection: NWConnection)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard isStarted,
+              let sessionID = clientIndex[clientId],
+              let session = sessions[sessionID],
+              session.isReady else {
+            return nil
+        }
+        return (sessionID, session.connection)
     }
 
     private func activeConnection(for sessionID: UUID) -> NWConnection? {
