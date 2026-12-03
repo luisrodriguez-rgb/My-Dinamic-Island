@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 
 import {
   clampGain,
+  clampSeekDelta,
   computeEffectiveGain,
   detectBrowserName,
   isCapturableTabUrl,
@@ -95,6 +96,16 @@ test("shouldTrackTab tracks audible tabs and active/pending/modified records", (
     ),
     true
   );
+  assert.equal(
+    shouldTrackTab(
+      { audible: false },
+      { gain: 1.0, muted: false, captureState: "idle", errorMessage: null, hasMedia: true, pausedByUser: true }
+    ),
+    true
+  );
+  assert.equal(clampSeekDelta(-10), -10);
+  assert.equal(clampSeekDelta(999), 300);
+  assert.equal(clampSeekDelta(Number.NaN), 0);
 });
 
 test("mergeWireTabs merges metadata, state, fallbacks, and sorts deterministically", () => {
@@ -143,19 +154,26 @@ test("mergeWireTabs merges metadata, state, fallbacks, and sorts deterministical
     ],
   ]);
 
-  const merged = mergeWireTabs(tabs, states);
+  const merged = mergeWireTabs(tabs, states, new Map([["https://www.youtube.com/favicon.ico", "data:image/png;base64,iVBOR="]]));
   assert.deepEqual(merged, [
     {
       tabId: 10,
       windowId: 1,
       title: "YouTube - Lo-Fi",
       url: "https://www.youtube.com/watch?v=abc",
-      favIconUrl: "https://www.youtube.com/favicon.ico",
+      favIconUrl: "data:image/png;base64,iVBOR=",
       audible: false,
       gain: 2.0,
       muted: false,
       captureState: "active",
       errorMessage: null,
+      isPlaying: null,
+      hasMedia: null,
+      currentTime: null,
+      duration: null,
+      mediaTitle: null,
+      mediaArtist: null,
+      artworkUrl: null,
     },
     {
       tabId: 20,
@@ -168,6 +186,13 @@ test("mergeWireTabs merges metadata, state, fallbacks, and sorts deterministical
       muted: true,
       captureState: "idle",
       errorMessage: null,
+      isPlaying: true,
+      hasMedia: true,
+      currentTime: null,
+      duration: null,
+      mediaTitle: null,
+      mediaArtist: null,
+      artworkUrl: null,
     },
   ]);
 });
@@ -196,6 +221,21 @@ test("parseServerMessage parses valid protocol frames and rejects malformed payl
   assert.deepEqual(
     parseServerMessage(JSON.stringify({ action: "resetTab", tabId: 123 })),
     { action: "resetTab", tabId: 123 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "togglePlayPause", tabId: 123 })),
+    { action: "togglePlayPause", tabId: 123 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "seekBy", tabId: 123, deltaSeconds: -10 })),
+    { action: "seekBy", tabId: 123, deltaSeconds: -10 }
+  );
+
+  assert.deepEqual(
+    parseServerMessage(JSON.stringify({ action: "focusTab", tabId: 123 })),
+    { action: "focusTab", tabId: 123 }
   );
 
   assert.deepEqual(
@@ -262,6 +302,7 @@ test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG 
 
   for (const filename of [
     "background.js",
+    "content.js",
     "offscreen.js",
     "popup.js",
     "offscreen.html",
@@ -272,7 +313,7 @@ test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG 
   }
 
   const popupHtml = readFileSync(path.join(distDir, "popup.html"), "utf8");
-  assert.ok(popupHtml.includes("Activar control en esta pestaña"));
+  assert.ok(popupHtml.includes("Activar Boost"));
   assert.ok(popupHtml.includes("ws://127.0.0.1:48921"));
 
   const bgJs = readFileSync(path.join(distDir, "background.js"), "utf8");

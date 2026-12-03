@@ -12,6 +12,10 @@ const GAIN_RAMP_TIME_CONSTANT_SEC = 0.015;
 const SOFT_CLIP_KNEE = 0.85;
 const SOFT_CLIP_HEADROOM = 0.15;
 const SOFT_CLIP_CURVE_SAMPLES = 4097;
+const FAVICON_RENDER_SIZE = 48;
+const MAX_FAVICON_FETCH_BYTES = 256 * 1024;
+const MAX_FAVICON_DATA_URL_CHARS = 24_000;
+const FAVICON_FETCH_TIMEOUT_MS = 3500;
 
 const pipelines = new Map<number, TabAudioPipeline>();
 
@@ -201,6 +205,107 @@ async function handleOffscreenRequest(request: OffscreenRequest): Promise<Offscr
     case "GET_CAPTURED_TABS": {
       return { ok: true, capturedTabIds: Array.from(pipelines.keys()) };
     }
+
+    case "RENDER_FAVICON_DATA_URL": {
+      const dataUrl = await renderFaviconAsPngDataUrl(request.url);
+      return { ok: true, dataUrl };
+    }
+  }
+}
+
+async function decodeImageBitmapOrSvg(blob: Blob): Promise<ImageBitmap | HTMLImageElement> {
+  try {
+    return await createImageBitmap(blob);
+  } catch {
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      const img = new Image();
+      img.decoding = "async";
+      img.src = objectUrl;
+      await img.decode();
+      return img;
+    } finally {
+      URL.revokeObjectURL(objectUrl);
+    }
+  }
+}
+
+function isPublicHttpsUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (
+      parsed.protocol !== "https:" ||
+      !host ||
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".localhost") ||
+      host.startsWith("127.") ||
+      host.startsWith("10.") ||
+      host.startsWith("192.168.") ||
+      host.startsWith("169.254.") ||
+      host === "[::1]"
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null> {
+  if (typeof rawUrl !== "string" || !isPublicHttpsUrl(rawUrl)) {
+    return null;
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), FAVICON_FETCH_TIMEOUT_MS);
+
+  try {
+    const response = await fetch(rawUrl, {
+      method: "GET",
+      redirect: "follow",
+      credentials: "omit",
+      signal: controller.signal,
+    });
+    if (!response.ok || (response.url && !isPublicHttpsUrl(response.url))) {
+      return null;
+    }
+
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType && !contentType.startsWith("image/")) {
+      return null;
+    }
+
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength === 0 || buffer.byteLength > MAX_FAVICON_FETCH_BYTES) {
+      return null;
+    }
+
+    const blob = new Blob([buffer], { type: contentType || "image/png" });
+    const drawable = await decodeImageBitmapOrSvg(blob);
+    try {
+      const canvas = document.createElement("canvas");
+      canvas.width = FAVICON_RENDER_SIZE;
+      canvas.height = FAVICON_RENDER_SIZE;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) {
+        return null;
+      }
+      ctx.clearRect(0, 0, FAVICON_RENDER_SIZE, FAVICON_RENDER_SIZE);
+      ctx.drawImage(drawable, 0, 0, FAVICON_RENDER_SIZE, FAVICON_RENDER_SIZE);
+      const dataUrl = canvas.toDataURL("image/png");
+      return dataUrl.length <= MAX_FAVICON_DATA_URL_CHARS ? dataUrl : null;
+    } finally {
+      if ("close" in drawable && typeof drawable.close === "function") {
+        drawable.close();
+      }
+    }
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
   }
 }
 

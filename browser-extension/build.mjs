@@ -184,6 +184,16 @@ async function runBuild() {
       logLevel: "silent",
     }),
     build({
+      entryPoints: [path.join(__dirname, "src/content.ts")],
+      outfile: path.join(distDir, "content.js"),
+      bundle: true,
+      format: "iife",
+      platform: "browser",
+      target: "chrome120",
+      sourcemap: false,
+      logLevel: "silent",
+    }),
+    build({
       entryPoints: [path.join(__dirname, "src/gainLogic.ts")],
       outfile: path.join(distDir, "gainLogic.js"),
       bundle: true,

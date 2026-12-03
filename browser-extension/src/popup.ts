@@ -17,6 +17,7 @@ const activateBtnEl = document.getElementById("activate-btn") as HTMLButtonEleme
 const hintTextEl = document.getElementById("hint-text") as HTMLParagraphElement;
 
 let activeTabId: number | null = null;
+let autoActivationAttempted = false;
 
 function setPill(el: HTMLSpanElement, label: string, tone: "ok" | "warn" | "err" | "idle"): void {
   el.textContent = label;
@@ -40,18 +41,38 @@ function renderConnection(state: ConnectionState, serverName: string | null): vo
 function renderTabCaptureState(state: TabCaptureState): void {
   switch (state) {
     case "active":
-      setPill(tabStatePillEl, "Activa", "ok");
+      setPill(tabStatePillEl, "Boost activo", "ok");
       break;
     case "needsActivation":
-      setPill(tabStatePillEl, "Requiere activación", "warn");
+      setPill(tabStatePillEl, "Requiere 1 clic", "warn");
       break;
     case "error":
       setPill(tabStatePillEl, "Error", "err");
       break;
     case "idle":
-      setPill(tabStatePillEl, "Inactiva", "idle");
+      setPill(tabStatePillEl, "Control 0-100% listo", "idle");
       break;
   }
+}
+
+function activateTab(tabId: number): void {
+  activateBtnEl.disabled = true;
+  void chrome.runtime
+    .sendMessage({
+      target: "background",
+      action: "ACTIVATE_TAB",
+      tabId,
+    })
+    .then((response: ActivateTabResponse) => {
+      if (response?.status) {
+        renderStatus(response.status);
+      } else {
+        return refreshStatus();
+      }
+    })
+    .catch(() => {
+      void refreshStatus();
+    });
 }
 
 function renderStatus(status: PopupStatusResponse): void {
@@ -92,11 +113,20 @@ function renderStatus(status: PopupStatusResponse): void {
     hintTextEl.textContent = "Chrome no permite capturar páginas internas del navegador.";
   } else if (tab.captureState === "active") {
     activateBtnEl.disabled = true;
-    hintTextEl.textContent = "El control de volumen y boost (hasta 200%) está activo en esta pestaña.";
+    hintTextEl.textContent = "Boost hasta 200% activo en esta pestaña.";
   } else {
     activateBtnEl.disabled = false;
     hintTextEl.textContent =
-      "Pulsa el botón para autorizar el control de ganancia en esta pestaña.";
+      "0–100% y Play/Pause funcionan sin activar nada. Pulsa solo si quieres Boost >100%.";
+
+    // 1-click UX: opening the extension icon while a tab awaits activation activates Boost immediately.
+    if (
+      !autoActivationAttempted &&
+      (tab.captureState === "needsActivation" || (tab.captureState === "idle" && tab.gain > 1.0005))
+    ) {
+      autoActivationAttempted = true;
+      activateTab(tab.tabId);
+    }
   }
 }
 
@@ -122,25 +152,7 @@ activateBtnEl.addEventListener("click", () => {
   if (activeTabId === null) {
     return;
   }
-  const targetTabId = activeTabId;
-  activateBtnEl.disabled = true;
-
-  void chrome.runtime
-    .sendMessage({
-      target: "background",
-      action: "ACTIVATE_TAB",
-      tabId: targetTabId,
-    })
-    .then((response: ActivateTabResponse) => {
-      if (response?.status) {
-        renderStatus(response.status);
-      } else {
-        return refreshStatus();
-      }
-    })
-    .catch(() => {
-      void refreshStatus();
-    });
+  activateTab(activeTabId);
 });
 
 void refreshStatus();

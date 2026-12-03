@@ -1,13 +1,22 @@
 {
   "manifest_version": 3,
   "name": "My-Sound Tab Bridge",
-  "version": "0.1.0",
-  "description": "Control per-tab volume and boost up to 200% from the My-Sound macOS menu bar mixer.",
-  "permissions": ["tabCapture", "tabs", "offscreen", "storage", "alarms"],
+  "version": "0.2.0",
+  "description": "Control per-tab volume, boost up to 200%, and play/pause/seek from the My-Sound macOS Dynamic Island.",
+  "permissions": ["tabCapture", "tabs", "offscreen", "storage", "alarms", "scripting"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
   "action": {
     "default_title": "My-Sound",
     "default_popup": "popup.html",

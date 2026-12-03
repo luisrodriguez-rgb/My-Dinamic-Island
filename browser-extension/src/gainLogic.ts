@@ -2,6 +2,7 @@ import {
   GAIN_MAX,
   GAIN_MIN,
   GAIN_UNITY,
+  SEEK_MAX_ABS_SEC,
   type ServerMessage,
   type TabCaptureState,
   type WireTab,
@@ -12,6 +13,14 @@ export interface TabAudioRecord {
   muted: boolean;
   captureState: TabCaptureState;
   errorMessage: string | null;
+  hasMedia?: boolean;
+  isPlaying?: boolean;
+  pausedByUser?: boolean;
+  currentTime?: number | null;
+  duration?: number | null;
+  mediaTitle?: string | null;
+  mediaArtist?: string | null;
+  artworkUrl?: string | null;
 }
 
 export interface TabSnapshotInput {
@@ -41,7 +50,7 @@ const ALLOWED_DATA_IMAGE_PREFIXES = [
 ] as const;
 
 /**
- * Sanitizes a tab favicon URL to prevent oversized WebSocket payloads and unsafe schemes/SSRF.
+ * Sanitizes a tab favicon or artwork URL to prevent oversized WebSocket payloads and unsafe schemes/SSRF.
  */
 export function sanitizeFaviconUrl(raw?: string | null): string | null {
   if (typeof raw !== "string") {
@@ -90,6 +99,16 @@ export function clampGain(value: number): number {
 }
 
 /**
+ * Clamps seek deltas in seconds to [-300, 300], returning 0 for non-finite values.
+ */
+export function clampSeekDelta(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 0;
+  }
+  return Math.min(SEEK_MAX_ABS_SEC, Math.max(-SEEK_MAX_ABS_SEC, value));
+}
+
+/**
  * Computes effective linear gain passed to Web Audio GainNode.
  */
 export function computeEffectiveGain(gain: number, muted: boolean): number {
@@ -108,7 +127,7 @@ export function nextBackoffMs(attempt: number): number {
 }
 
 /**
- * Tracks tabs that are currently audible or hold an active/pending/modified audio state.
+ * Tracks tabs that are currently audible, hold active/pending/modified audio state, or host active/paused media.
  */
 export function shouldTrackTab(
   tab: { audible?: boolean },
@@ -123,16 +142,19 @@ export function shouldTrackTab(
   return (
     state.captureState !== "idle" ||
     state.muted ||
+    state.hasMedia === true ||
+    state.pausedByUser === true ||
     Math.abs(clampGain(state.gain) - GAIN_UNITY) > GAIN_EPSILON
   );
 }
 
 /**
- * Merges browser tab metadata with local capture/gain state into sorted WireTab snapshots.
+ * Merges browser tab metadata with local capture/gain/media state into sorted WireTab snapshots.
  */
 export function mergeWireTabs(
   tabs: readonly TabSnapshotInput[],
-  stateByTabId: ReadonlyMap<number, TabAudioRecord>
+  stateByTabId: ReadonlyMap<number, TabAudioRecord>,
+  renderedFavicons?: ReadonlyMap<string, string>
 ): WireTab[] {
   const result: WireTab[] = [];
 
@@ -150,17 +172,32 @@ export function mergeWireTabs(
         ? tab.title
         : tab.url ?? `Tab ${tab.id}`;
 
+    const rawFavicon = typeof tab.favIconUrl === "string" ? tab.favIconUrl.trim() : "";
+    const cachedFavicon = rawFavicon ? renderedFavicons?.get(rawFavicon) : undefined;
+    const favIconUrl = sanitizeFaviconUrl(cachedFavicon ?? tab.favIconUrl);
+
+    const rawArtwork = typeof state?.artworkUrl === "string" ? state.artworkUrl.trim() : "";
+    const cachedArtwork = rawArtwork ? renderedFavicons?.get(rawArtwork) : undefined;
+    const artworkUrl = sanitizeFaviconUrl(cachedArtwork ?? state?.artworkUrl);
+
     result.push({
       tabId: tab.id,
       windowId: typeof tab.windowId === "number" ? tab.windowId : null,
       title,
       url: typeof tab.url === "string" ? tab.url : null,
-      favIconUrl: sanitizeFaviconUrl(tab.favIconUrl),
+      favIconUrl,
       audible: tab.audible === true,
       gain: clampGain(state?.gain ?? GAIN_UNITY),
       muted: state?.muted ?? tab.mutedInfo?.muted === true,
       captureState: state?.captureState ?? "idle",
       errorMessage: state?.errorMessage ?? null,
+      isPlaying: state?.isPlaying ?? (tab.audible === true ? true : null),
+      hasMedia: state?.hasMedia ?? (tab.audible === true ? true : null),
+      currentTime: typeof state?.currentTime === "number" ? state.currentTime : null,
+      duration: typeof state?.duration === "number" ? state.duration : null,
+      mediaTitle: state?.mediaTitle ?? null,
+      mediaArtist: state?.mediaArtist ?? null,
+      artworkUrl,
     });
   }
 
@@ -246,6 +283,42 @@ export function parseServerMessage(raw: string): ServerMessage | null {
       if (typeof obj.tabId === "number" && Number.isInteger(obj.tabId)) {
         return {
           action: "resetTab",
+          tabId: obj.tabId,
+        };
+      }
+      return null;
+    }
+
+    case "togglePlayPause": {
+      if (typeof obj.tabId === "number" && Number.isInteger(obj.tabId)) {
+        return {
+          action: "togglePlayPause",
+          tabId: obj.tabId,
+        };
+      }
+      return null;
+    }
+
+    case "seekBy": {
+      if (
+        typeof obj.tabId === "number" &&
+        Number.isInteger(obj.tabId) &&
+        typeof obj.deltaSeconds === "number" &&
+        Number.isFinite(obj.deltaSeconds)
+      ) {
+        return {
+          action: "seekBy",
+          tabId: obj.tabId,
+          deltaSeconds: clampSeekDelta(obj.deltaSeconds),
+        };
+      }
+      return null;
+    }
+
+    case "focusTab": {
+      if (typeof obj.tabId === "number" && Number.isInteger(obj.tabId)) {
+        return {
+          action: "focusTab",
           tabId: obj.tabId,
         };
       }
