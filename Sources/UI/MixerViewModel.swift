@@ -1,0 +1,220 @@
+import AppKit
+import Foundation
+import MySoundCore
+import Observation
+
+/// Coordinates state and user actions between CoreAudio process taps and the browser WebSocket bridge.
+@MainActor
+@Observable
+public final class MixerViewModel {
+    public private(set) var apps: [AudioApp] = []
+    public private(set) var tabs: [BrowserTab] = []
+    public private(set) var permissionStatus: AudioPermissionStatus = .unknown
+    public private(set) var bridgeState: BridgeConnectionState = .stopped
+    public private(set) var startupError: String?
+
+    @ObservationIgnored private let audioController: any AudioControllerProtocol
+    @ObservationIgnored private let bridgeService: any BridgeServiceProtocol
+    @ObservationIgnored private var streamTasks: [Task<Void, Never>] = []
+    @ObservationIgnored private var iconCache: [String: NSImage] = [:]
+    @ObservationIgnored private var isStarted = false
+
+    private static let audioCaptureSettingsURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
+    )
+
+    public init(
+        audioController: any AudioControllerProtocol,
+        bridgeService: any BridgeServiceProtocol
+    ) {
+        self.audioController = audioController
+        self.bridgeService = bridgeService
+    }
+
+    /// True when at least one app or tab is currently unmuted.
+    public var isAnyUnmuted: Bool {
+        apps.contains(where: { !$0.isMuted }) || tabs.contains(where: { !$0.isMuted })
+    }
+
+    /// True when there is at least one app or tab available to control.
+    public var hasControllableItems: Bool {
+        !apps.isEmpty || !tabs.isEmpty
+    }
+
+    /// Starts both audio and bridge services and begins consuming their update streams.
+    /// Calling `start()` while already started is a no-op.
+    public func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        startupError = nil
+
+        let appStream = audioController.appUpdates()
+        let permissionStream = audioController.permissionStatusUpdates()
+        let tabStream = bridgeService.tabUpdates()
+        let connectionStream = bridgeService.connectionStateUpdates()
+
+        var errors: [String] = []
+        do {
+            try audioController.start()
+        } catch {
+            errors.append("AudioEngine: \(error.localizedDescription)")
+        }
+
+        do {
+            try bridgeService.start()
+        } catch {
+            errors.append("Bridge: \(error.localizedDescription)")
+        }
+
+        if !errors.isEmpty {
+            startupError = errors.joined(separator: "\n")
+        }
+
+        streamTasks = [
+            Task { [weak self] in
+                for await updatedApps in appStream {
+                    guard !Task.isCancelled else { break }
+                    self?.applyAppUpdate(updatedApps)
+                }
+            },
+            Task { [weak self] in
+                for await status in permissionStream {
+                    guard !Task.isCancelled else { break }
+                    self?.permissionStatus = status
+                }
+            },
+            Task { [weak self] in
+                for await updatedTabs in tabStream {
+                    guard !Task.isCancelled else { break }
+                    self?.tabs = updatedTabs
+                }
+            },
+            Task { [weak self] in
+                for await state in connectionStream {
+                    guard !Task.isCancelled else { break }
+                    self?.bridgeState = state
+                }
+            }
+        ]
+    }
+
+    /// Cancels all stream consumer tasks and stops both underlying services.
+    public func stop() {
+        guard isStarted else { return }
+        isStarted = false
+
+        for task in streamTasks {
+            task.cancel()
+        }
+        streamTasks.removeAll()
+
+        audioController.stop()
+        bridgeService.stop()
+    }
+
+    /// Updates gain for a macOS application, clamped to `GainLimits`.
+    public func setAppVolume(appID: String, gain: Float) {
+        let clamped = GainLimits.clamp(gain)
+        if let index = apps.firstIndex(where: { $0.id == appID }) {
+            apps[index].gain = clamped
+        }
+        audioController.setVolume(forAppID: appID, gain: clamped)
+    }
+
+    /// Toggles mute state for a macOS application.
+    public func toggleAppMute(appID: String) {
+        guard let index = apps.firstIndex(where: { $0.id == appID }) else { return }
+        let nextMuted = !apps[index].isMuted
+        apps[index].isMuted = nextMuted
+        audioController.setMuted(forAppID: appID, muted: nextMuted)
+    }
+
+    /// Updates gain for a browser tab, clamped to `GainLimits`.
+    public func setTabVolume(tab: BrowserTab, gain: Float) {
+        let clamped = GainLimits.clamp(gain)
+        if let index = tabs.firstIndex(where: { $0.id == tab.id }) {
+            tabs[index].gain = clamped
+        }
+        bridgeService.setTabVolume(clientId: tab.clientId, tabId: tab.tabId, gain: clamped)
+    }
+
+    /// Toggles mute state for a browser tab.
+    public func toggleTabMute(tab: BrowserTab) {
+        let index = tabs.firstIndex(where: { $0.id == tab.id })
+        let currentMuted = index.map { tabs[$0].isMuted } ?? tab.isMuted
+        let nextMuted = !currentMuted
+        if let index {
+            tabs[index].isMuted = nextMuted
+        }
+        bridgeService.setTabMuted(clientId: tab.clientId, tabId: tab.tabId, muted: nextMuted)
+    }
+
+    /// Resets all applications and browser tabs back to unity gain (`1.0`) and unmuted.
+    public func resetAll() {
+        for index in apps.indices {
+            apps[index].gain = GainLimits.unity
+            apps[index].isMuted = false
+        }
+        audioController.resetAll()
+
+        let currentTabs = tabs
+        for index in tabs.indices {
+            tabs[index].gain = GainLimits.unity
+            tabs[index].isMuted = false
+        }
+        for tab in currentTabs {
+            bridgeService.resetTab(clientId: tab.clientId, tabId: tab.tabId)
+        }
+    }
+
+    /// Mutes all apps and tabs if any item is unmuted; otherwise unmutes all items.
+    public func toggleMuteAll() {
+        guard hasControllableItems else { return }
+        let targetMuted = isAnyUnmuted
+
+        for index in apps.indices {
+            apps[index].isMuted = targetMuted
+            audioController.setMuted(forAppID: apps[index].id, muted: targetMuted)
+        }
+
+        for index in tabs.indices {
+            tabs[index].isMuted = targetMuted
+            bridgeService.setTabMuted(
+                clientId: tabs[index].clientId,
+                tabId: tabs[index].tabId,
+                muted: targetMuted
+            )
+        }
+    }
+
+    /// Requests a fresh snapshot of macOS audio apps and browser tabs.
+    public func refresh() {
+        audioController.refreshApps()
+        bridgeService.requestSync()
+    }
+
+    /// Returns a cached application icon for the given `AudioApp`, if available.
+    public func appIcon(for app: AudioApp) -> NSImage? {
+        if let cached = iconCache[app.id] {
+            return cached
+        }
+        guard app.pid > 0,
+              let icon = NSRunningApplication(processIdentifier: app.pid)?.icon else {
+            return nil
+        }
+        iconCache[app.id] = icon
+        return icon
+    }
+
+    /// Opens macOS System Settings directly to the Audio Capture privacy pane.
+    public func openSystemAudioPermissions() {
+        guard let url = Self.audioCaptureSettingsURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    private func applyAppUpdate(_ updatedApps: [AudioApp]) {
+        apps = updatedApps
+        let activeIDs = Set(updatedApps.map(\.id))
+        iconCache = iconCache.filter { activeIDs.contains($0.key) }
+    }
+}
