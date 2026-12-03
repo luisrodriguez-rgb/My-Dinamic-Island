@@ -223,22 +223,7 @@ struct MixerRowView: View {
             }
 
         case .favicon(let url):
-            if let url {
-                AsyncImage(url: url) { phase in
-                    switch phase {
-                    case .success(let image):
-                        image
-                            .resizable()
-                            .interpolation(.high)
-                            .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                    case .empty, .failure:
-                        faviconFallback
-                    @unknown default:
-                        faviconFallback
-                    }
-                }
-            } else {
+            SafeFaviconImage(url: url) {
                 faviconFallback
             }
         }
@@ -308,89 +293,9 @@ struct MixerRowView: View {
         return .primary
     }
 
-    private static let maxDataFaviconBytes = 65_536
-    private static let allowedDataImagePrefixes = [
-        "data:image/png;",
-        "data:image/jpeg;",
-        "data:image/jpg;",
-        "data:image/webp;",
-        "data:image/gif;",
-        "data:image/x-icon;",
-        "data:image/vnd.microsoft.icon;"
-    ]
-
     /// Allows only public HTTPS favicons (blocking local/private IPs to prevent SSRF)
     /// and size-bounded raster `data:image/*` URIs.
     internal static func sanitizedFaviconURL(_ raw: String) -> URL? {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty,
-              let url = URL(string: trimmed),
-              let scheme = url.scheme?.lowercased() else {
-            return nil
-        }
-
-        if scheme == "data" {
-            guard trimmed.utf8.count <= maxDataFaviconBytes else { return nil }
-            let lower = trimmed.lowercased()
-            guard allowedDataImagePrefixes.contains(where: { lower.hasPrefix($0) }) else {
-                return nil
-            }
-            return url
-        }
-
-        guard scheme == "https",
-              let host = url.host?.lowercased(),
-              !host.isEmpty,
-              !isPrivateOrLocalHost(host) else {
-            return nil
-        }
-
-        return url
-    }
-
-    private static func isPrivateOrLocalHost(_ host: String) -> Bool {
-        if host == "localhost" || host.hasSuffix(".local") || host.hasSuffix(".localhost") {
-            return true
-        }
-        // Reject single-label hosts or integer/hex IP encodings (e.g. 2130706433 / 0x7f000001).
-        if !host.contains(".") && !host.contains(":") {
-            return true
-        }
-        if isDisallowedIPv4(host) {
-            return true
-        }
-        let unbracketed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
-        if unbracketed.contains(":") {
-            if unbracketed == "::1" || unbracketed == "::" ||
-               unbracketed.hasPrefix("fe80") ||
-               unbracketed.hasPrefix("fc") ||
-               unbracketed.hasPrefix("fd") ||
-               unbracketed.hasPrefix("::ffff:") {
-                return true
-            }
-        }
-        return false
-    }
-
-    private static func isDisallowedIPv4(_ host: String) -> Bool {
-        let octets = host.split(separator: ".", omittingEmptySubsequences: false)
-        guard octets.count == 4 else { return false }
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(4)
-        for part in octets {
-            guard let byte = UInt8(part) else {
-                // Non-decimal dotted quad (e.g. hex/octal obfuscated IPv4) -> reject conservatively if numeric-like.
-                return part.hasPrefix("0x") || part.hasPrefix("0X")
-            }
-            bytes.append(byte)
-        }
-        let a = bytes[0]
-        let b = bytes[1]
-        if a == 0 || a == 10 || a == 127 { return true }
-        if a == 169 && b == 254 { return true }
-        if a == 172 && (16...31).contains(b) { return true }
-        if a == 192 && b == 168 { return true }
-        if a == 100 && (64...127).contains(b) { return true }
-        return false
+        SafeFaviconValidator.sanitizedURL(raw)
     }
 }
