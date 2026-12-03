@@ -229,7 +229,7 @@ public struct NotchIslandView: View {
         }
         .frame(width: totalWidth, height: notchSize.height)
         .contentShape(Rectangle())
-        .pointingHandCursor()
+        .pointingHandCursor(enabled: !presentation.isExpanded)
         .onTapGesture {
             onExpand()
         }

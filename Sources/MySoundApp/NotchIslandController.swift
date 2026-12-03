@@ -307,6 +307,7 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         animationGeneration &+= 1
         let gen = animationGeneration
 
+        let collapseMetrics = currentNotchMetrics()
         isExpanded = false
         isPinned = false
         presentation.isHoveringNotch = false
@@ -315,7 +316,7 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
 
         // Immediately confine tracking/hit-testing to the collapsed notch rect so cursor sweeps
         // across the closing canvas cannot re-trigger mouseEntered during the 340ms spring.
-        if let panel, let containerView, let metrics = currentNotchMetrics() {
+        if let panel, let containerView, let metrics = collapseMetrics {
             let activeAudio = viewModel.hasActiveAudio
             let collapsedW = NotchIslandView.collapsedWidth(
                 notchSize: metrics.notchSize,
