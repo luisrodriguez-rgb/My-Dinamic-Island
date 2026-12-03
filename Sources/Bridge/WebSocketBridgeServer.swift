@@ -31,6 +31,10 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
     private let requestedPort: UInt16
     private let allowedOriginSchemes: Set<String>
+    private let explicitAllowedExtensionIDs: Set<String>?
+    private let pinFirstExtensionOrigin: Bool
+    private let pinnedOriginsDefaultsKey: String?
+    private let authToken: String?
     private let queue = DispatchQueue(label: "com.mysound.bridge")
     private let queueKey = DispatchSpecificKey<Void>()
     private let encoder = JSONEncoder()
@@ -47,15 +51,32 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     private var _actualPort: UInt16?
     private var sessions: [UUID: ClientSession] = [:]
     private var clientIndex: [String: UUID] = [:]
+    private var pinnedExtensionIDs: Set<String>
 
     /// Creates a bridge server configured to bind on `127.0.0.1` using `port` (or an ephemeral port when `0`).
-    /// Only WebSocket upgrade requests whose `Origin` scheme matches `allowedOriginSchemes` are accepted.
+    /// Only WebSocket upgrade requests whose `Origin` scheme matches `allowedOriginSchemes` (and, when enabled,
+    /// pinned/allowed extension IDs and shared token) are accepted.
     public init(
         port: UInt16 = 48921,
-        allowedOriginSchemes: Set<String> = ["chrome-extension"]
+        allowedOriginSchemes: Set<String> = ["chrome-extension"],
+        allowedExtensionIDs: Set<String>? = nil,
+        pinFirstExtensionOrigin: Bool = false,
+        pinnedOriginsDefaultsKey: String? = "mysound.pinnedExtensionOrigins",
+        authToken: String? = nil
     ) {
         self.requestedPort = port
         self.allowedOriginSchemes = Set(allowedOriginSchemes.map { $0.lowercased() })
+        self.explicitAllowedExtensionIDs = allowedExtensionIDs.map { Set($0.map { $0.lowercased() }) }
+        self.pinFirstExtensionOrigin = pinFirstExtensionOrigin
+        self.pinnedOriginsDefaultsKey = pinFirstExtensionOrigin ? pinnedOriginsDefaultsKey : nil
+        self.authToken = (authToken?.isEmpty == false) ? authToken : nil
+        if pinFirstExtensionOrigin,
+           let key = pinnedOriginsDefaultsKey,
+           let saved = UserDefaults.standard.stringArray(forKey: key) {
+            self.pinnedExtensionIDs = Set(saved.map { $0.lowercased() })
+        } else {
+            self.pinnedExtensionIDs = []
+        }
         self.queue.setSpecific(key: self.queueKey, value: ())
     }
 
@@ -95,15 +116,17 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         wsOptions.maximumMessageSize = Self.maxWebSocketMessageSize
-        let allowedSchemes = self.allowedOriginSchemes
         wsOptions.setClientRequestHandler(queue) { [weak self] _, headers in
-            guard let self, self.isListenerRunning() else {
+            guard let self else {
                 return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
             }
             let origin = headers.first {
                 $0.0.caseInsensitiveCompare("Origin") == .orderedSame
             }?.1
-            guard Self.isAllowedOrigin(origin, allowedSchemes: allowedSchemes) else {
+            let headerToken = headers.first {
+                $0.0.caseInsensitiveCompare("X-MySound-Token") == .orderedSame
+            }?.1
+            guard self.validateUpgradeRequest(origin: origin, headerToken: headerToken) else {
                 return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
             }
             return NWProtocolWebSocket.Response(status: .accept, subprotocol: nil, additionalHeaders: nil)
@@ -242,6 +265,16 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     public func focusTab(clientId: String, tabId: Int) {
         guard let target = readyConnection(forClientId: clientId) else { return }
         send(.focusTab(tabId: tabId), on: target.connection, sessionID: target.sessionID)
+    }
+
+    /// Clears any Trust-On-First-Use (TOFU) pinned extension IDs so a reloaded/moved extension can pair.
+    public func resetPinnedExtensions() {
+        stateLock.lock()
+        pinnedExtensionIDs.removeAll()
+        if let key = pinnedOriginsDefaultsKey {
+            UserDefaults.standard.removeObject(forKey: key)
+        }
+        stateLock.unlock()
     }
 
     /// Broadcasts `requestSync` to all ready client connections.
@@ -436,13 +469,19 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
     private func processClientMessage(_ message: ClientMessage, from sessionID: UUID) {
         switch message {
-        case let .hello(version, rawClientId, browserName):
+        case let .hello(version, rawClientId, browserName, token):
             let clientId = rawClientId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard version == Self.supportedProtocolVersion,
                   !clientId.isEmpty,
                   clientId.count <= 128 else {
                 cleanupSession(sessionID: sessionID, cancelConnection: true)
                 return
+            }
+            if let expectedToken = authToken {
+                guard let token, Self.constantTimeEqual(token, expectedToken) else {
+                    cleanupSession(sessionID: sessionID, cancelConnection: true)
+                    return
+                }
             }
 
             var replacedConnection: NWConnection?
@@ -599,10 +638,61 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         }
     }
 
-    private func isListenerRunning() -> Bool {
+    private func validateUpgradeRequest(origin: String?, headerToken: String?) -> Bool {
+        guard Self.isAllowedOrigin(origin, allowedSchemes: allowedOriginSchemes),
+              let originHost = Self.extractOriginHost(from: origin) else {
+            return false
+        }
+
+        if let explicitAllowedExtensionIDs, !explicitAllowedExtensionIDs.contains(originHost) {
+            return false
+        }
+
+        if let expectedToken = authToken, let headerToken, !Self.constantTimeEqual(headerToken, expectedToken) {
+            return false
+        }
+
+        let canPinOnUpgrade = authToken == nil || headerToken != nil
         stateLock.lock()
         defer { stateLock.unlock() }
-        return isStarted
+        guard isStarted else { return false }
+
+        if pinFirstExtensionOrigin {
+            if pinnedExtensionIDs.isEmpty {
+                if canPinOnUpgrade {
+                    pinnedExtensionIDs.insert(originHost)
+                    if let key = pinnedOriginsDefaultsKey {
+                        UserDefaults.standard.set(Array(pinnedExtensionIDs), forKey: key)
+                    }
+                }
+            } else if !pinnedExtensionIDs.contains(originHost) {
+                return false
+            }
+        }
+        return true
+    }
+
+    internal static func constantTimeEqual(_ lhs: String, _ rhs: String) -> Bool {
+        let a = Array(lhs.utf8)
+        let b = Array(rhs.utf8)
+        let maxLen = max(a.count, b.count)
+        var diff: UInt8 = a.count == b.count ? 0 : 1
+        for i in 0..<maxLen {
+            let lhsByte: UInt8 = i < a.count ? a[i] : 0
+            let rhsByte: UInt8 = i < b.count ? b[i] : 0
+            diff |= (lhsByte ^ rhsByte)
+        }
+        return diff == 0
+    }
+
+    internal static func extractOriginHost(from rawOrigin: String?) -> String? {
+        guard let trimmed = rawOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let components = URLComponents(string: trimmed),
+              let host = components.host?.lowercased(),
+              !host.isEmpty else {
+            return nil
+        }
+        return host
     }
 
     internal static func isAllowedOrigin(

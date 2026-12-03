@@ -117,6 +117,10 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
         safariBridge.requestSync()
     }
 
+    public func resetPinnedExtensions() {
+        websocketBridge.resetPinnedExtensions()
+    }
+
     public func tabUpdates() -> AsyncStream<[BrowserTab]> {
         tabBroadcaster.stream()
     }

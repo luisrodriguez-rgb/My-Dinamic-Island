@@ -21,12 +21,15 @@ public protocol BridgeServiceProtocol: AnyObject, Sendable {
     func seekTab(clientId: String, tabId: Int, deltaSeconds: Double)
     func focusTab(clientId: String, tabId: Int)
     func requestSync()
+    func resetPinnedExtensions()
     func tabUpdates() -> AsyncStream<[BrowserTab]>
     func connectionStateUpdates() -> AsyncStream<BridgeConnectionState>
     func safariStatusUpdates() -> AsyncStream<SafariBridgeStatus>
 }
 
 public extension BridgeServiceProtocol {
+    func resetPinnedExtensions() {}
+
     func safariStatusUpdates() -> AsyncStream<SafariBridgeStatus> {
         AsyncStream { continuation in
             continuation.yield(.inactive)

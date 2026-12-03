@@ -83,7 +83,7 @@ public struct WireTab: Codable, Equatable, Sendable {
 }
 
 public enum ClientMessage: Equatable, Sendable {
-    case hello(version: Int, clientId: String, browserName: String)
+    case hello(version: Int, clientId: String, browserName: String, token: String? = nil)
     case tabsUpdate(clientId: String, tabs: [WireTab])
     case tabState(
         clientId: String,
@@ -118,6 +118,10 @@ extension ClientMessage: Codable {
         case pong
     }
 
+    private enum TokenCodingKey: String, CodingKey {
+        case token
+    }
+
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         let type = try container.decode(MessageType.self, forKey: .type)
@@ -126,7 +130,9 @@ extension ClientMessage: Codable {
             let version = try container.decode(Int.self, forKey: .version)
             let clientId = try container.decode(String.self, forKey: .clientId)
             let browserName = try container.decode(String.self, forKey: .browserName)
-            self = .hello(version: version, clientId: clientId, browserName: browserName)
+            let tokenContainer = try decoder.container(keyedBy: TokenCodingKey.self)
+            let token = try tokenContainer.decodeIfPresent(String.self, forKey: .token)
+            self = .hello(version: version, clientId: clientId, browserName: browserName, token: token)
 
         case .tabsUpdate:
             let clientId = try container.decode(String.self, forKey: .clientId)
@@ -158,11 +164,15 @@ extension ClientMessage: Codable {
     public func encode(to encoder: Encoder) throws {
         var container = encoder.container(keyedBy: CodingKeys.self)
         switch self {
-        case let .hello(version, clientId, browserName):
+        case let .hello(version, clientId, browserName, token):
             try container.encode(MessageType.hello, forKey: .type)
             try container.encode(version, forKey: .version)
             try container.encode(clientId, forKey: .clientId)
             try container.encode(browserName, forKey: .browserName)
+            if let token {
+                var tokenContainer = encoder.container(keyedBy: TokenCodingKey.self)
+                try tokenContainer.encode(token, forKey: .token)
+            }
 
         case let .tabsUpdate(clientId, tabs):
             try container.encode(MessageType.tabsUpdate, forKey: .type)

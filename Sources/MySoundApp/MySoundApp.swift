@@ -54,7 +54,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let vm = MixerViewModel(
             audioController: audioController,
             bridgeService: CompositeBridgeService(
-                websocketBridge: WebSocketBridgeServer(),
+                websocketBridge: WebSocketBridgeServer(pinFirstExtensionOrigin: true),
                 safariBridge: safariBridge
             )
         )
