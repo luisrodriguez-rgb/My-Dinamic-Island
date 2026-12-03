@@ -35,9 +35,12 @@ private final class TestWebSocketClient: @unchecked Sendable {
     private var cancelledIDs: Set<UUID> = []
     private var isClosed = false
 
-    init(port: UInt16) {
+    init(port: UInt16, origin: String? = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa") {
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
+        if let origin {
+            wsOptions.setAdditionalHeaders([("Origin", origin)])
+        }
         let parameters = NWParameters.tcp
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
         let endpoint = NWEndpoint.url(URL(string: "ws://127.0.0.1:\(port)")!)
@@ -565,5 +568,66 @@ struct WebSocketBridgeServerTests {
         #expect(stoppedTabs.isEmpty)
         let stoppedConn = try await waitForValue(in: mock.connectionStateUpdates()) { $0 == .stopped }
         #expect(stoppedConn == .stopped)
+    }
+
+    @Test("Rejects unauthorized WebSocket origins (CSWSH) and caps excessive tab payloads")
+    func securityOriginAndTabCap() async throws {
+        #expect(WebSocketBridgeServer.isAllowedOrigin("chrome-extension://abcdefghijklmnopabcdefghijklmnop"))
+        #expect(!WebSocketBridgeServer.isAllowedOrigin("https://evil.example"))
+        #expect(!WebSocketBridgeServer.isAllowedOrigin("http://localhost:3000"))
+        #expect(!WebSocketBridgeServer.isAllowedOrigin("chrome-extension://bad/path"))
+        #expect(!WebSocketBridgeServer.isAllowedOrigin(nil))
+
+        let server = WebSocketBridgeServer(port: 0)
+        defer { server.stop() }
+        try server.start()
+
+        guard case let .listening(port, _) = try await waitForValue(in: server.connectionStateUpdates(), matching: {
+            if case .listening = $0 { return true }
+            return false
+        }) else {
+            Issue.record("Server failed to listen")
+            return
+        }
+
+        // 1. Disallowed web Origin must be rejected
+        let evilClient = TestWebSocketClient(port: port, origin: "https://evil.example")
+        defer { evilClient.cancel() }
+        var evilConnected = false
+        do {
+            try await evilClient.connect(timeout: .seconds(2))
+            evilConnected = true
+        } catch {
+            evilConnected = false
+        }
+        #expect(!evilConnected)
+
+        // 2. Missing Origin header must be rejected
+        let noOriginClient = TestWebSocketClient(port: port, origin: nil)
+        defer { noOriginClient.cancel() }
+        var noOriginConnected = false
+        do {
+            try await noOriginClient.connect(timeout: .seconds(2))
+            noOriginConnected = true
+        } catch {
+            noOriginConnected = false
+        }
+        #expect(!noOriginConnected)
+
+        // 3. Legitimate extension Origin connects and tabsUpdate > 200 is capped
+        let validClient = TestWebSocketClient(port: port)
+        defer { validClient.cancel() }
+        try await validClient.connect()
+        try await validClient.send(.hello(version: 1, clientId: "ext-cap-test", browserName: "Chrome"))
+        _ = try await validClient.receiveServerMessage()
+        _ = try await validClient.receiveServerMessage()
+
+        let oversizedTabs = (1...250).map { id in
+            WireTab(tabId: id, windowId: 1, title: "Tab \(id)", audible: true)
+        }
+        try await validClient.send(.tabsUpdate(clientId: "ext-cap-test", tabs: oversizedTabs))
+
+        let cappedTabs = try await waitForValue(in: server.tabUpdates()) { !$0.isEmpty }
+        #expect(cappedTabs.count == 200)
     }
 }

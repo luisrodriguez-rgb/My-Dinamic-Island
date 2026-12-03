@@ -19,9 +19,13 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     }
 
     private static let heartbeatIntervalSeconds = 20
-    private static let maxWebSocketMessageSize = 4 * 1024 * 1024
+    private static let heartbeatTimeoutSeconds: TimeInterval = 65
+    private static let maxWebSocketMessageSize = 256 * 1024
+    private static let maxConnections = 16
+    private static let maxTabsPerClient = 200
 
     private let requestedPort: UInt16
+    private let allowedOriginSchemes: Set<String>
     private let queue = DispatchQueue(label: "com.mysound.bridge")
     private let stateLock = NSLock()
     private let tabBroadcaster = StreamBroadcaster<[BrowserTab]>(initialValue: [])
@@ -37,8 +41,13 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     private var clientIndex: [String: UUID] = [:]
 
     /// Creates a bridge server configured to bind on `127.0.0.1` using `port` (or an ephemeral port when `0`).
-    public init(port: UInt16 = 48921) {
+    /// Only WebSocket upgrade requests whose `Origin` scheme matches `allowedOriginSchemes` are accepted.
+    public init(
+        port: UInt16 = 48921,
+        allowedOriginSchemes: Set<String> = ["chrome-extension"]
+    ) {
         self.requestedPort = port
+        self.allowedOriginSchemes = Set(allowedOriginSchemes.map { $0.lowercased() })
     }
 
     deinit {
@@ -77,6 +86,19 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
         let wsOptions = NWProtocolWebSocket.Options()
         wsOptions.autoReplyPing = true
         wsOptions.maximumMessageSize = Self.maxWebSocketMessageSize
+        let allowedSchemes = self.allowedOriginSchemes
+        wsOptions.setClientRequestHandler(queue) { [weak self] _, headers in
+            guard let self, self.canAcceptAnotherConnection() else {
+                return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
+            }
+            let origin = headers.first {
+                $0.0.caseInsensitiveCompare("Origin") == .orderedSame
+            }?.1
+            guard Self.isAllowedOrigin(origin, allowedSchemes: allowedSchemes) else {
+                return NWProtocolWebSocket.Response(status: .reject, subprotocol: nil, additionalHeaders: nil)
+            }
+            return NWProtocolWebSocket.Response(status: .accept, subprotocol: nil, additionalHeaders: nil)
+        }
 
         let parameters = NWParameters.tcp
         parameters.defaultProtocolStack.applicationProtocols.insert(wsOptions, at: 0)
@@ -273,7 +295,7 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
 
     private func handleNewConnection(listenerID: UUID, connection: NWConnection) {
         stateLock.lock()
-        guard isStarted, self.listenerID == listenerID else {
+        guard isStarted, self.listenerID == listenerID, sessions.count < Self.maxConnections else {
             stateLock.unlock()
             connection.cancel()
             return
@@ -429,9 +451,10 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
             }
 
             let browserName = session.browserName ?? "Browser"
+            let boundedTabs = wireTabs.prefix(Self.maxTabsPerClient)
             var updatedTabs: [Int: BrowserTab] = [:]
-            updatedTabs.reserveCapacity(wireTabs.count)
-            for wireTab in wireTabs {
+            updatedTabs.reserveCapacity(boundedTabs.count)
+            for wireTab in boundedTabs {
                 let tab = wireTab.toBrowserTab(clientId: effectiveClientId, browserName: browserName)
                 updatedTabs[tab.tabId] = tab
             }
@@ -480,18 +503,63 @@ public final class WebSocketBridgeServer: BridgeServiceProtocol, @unchecked Send
     }
 
     private func handleHeartbeat(timerID: UUID) {
+        let now = Date()
         stateLock.lock()
         guard isStarted, self.timerID == timerID else {
             stateLock.unlock()
             return
         }
-        let targets = sessions.values.filter(\.isReady).map { ($0.id, $0.connection) }
+
+        var expiredSessionIDs: [UUID] = []
+        var activeTargets: [(UUID, NWConnection)] = []
+        for session in sessions.values where session.isReady {
+            if now.timeIntervalSince(session.lastSeen) > Self.heartbeatTimeoutSeconds {
+                expiredSessionIDs.append(session.id)
+            } else {
+                activeTargets.append((session.id, session.connection))
+            }
+        }
         stateLock.unlock()
 
-        guard !targets.isEmpty else { return }
-        let pingMessage = ServerMessage.ping(timestamp: Int64(Date().timeIntervalSince1970))
-        for (sessionID, connection) in targets {
+        for expiredID in expiredSessionIDs {
+            cleanupSession(sessionID: expiredID, cancelConnection: true)
+        }
+
+        guard !activeTargets.isEmpty else { return }
+        let pingMessage = ServerMessage.ping(timestamp: Int64(now.timeIntervalSince1970))
+        for (sessionID, connection) in activeTargets {
             send(pingMessage, on: connection, sessionID: sessionID)
+        }
+    }
+
+    private func canAcceptAnotherConnection() -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return isStarted && sessions.count <= Self.maxConnections
+    }
+
+    internal static func isAllowedOrigin(
+        _ rawOrigin: String?,
+        allowedSchemes: Set<String> = ["chrome-extension"]
+    ) -> Bool {
+        guard let trimmed = rawOrigin?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty,
+              let components = URLComponents(string: trimmed),
+              let scheme = components.scheme?.lowercased(),
+              allowedSchemes.contains(scheme),
+              components.user == nil,
+              components.password == nil,
+              components.port == nil,
+              components.query == nil,
+              components.fragment == nil,
+              components.path.isEmpty || components.path == "/",
+              let host = components.host,
+              !host.isEmpty else {
+            return false
+        }
+        return host.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return (v >= 97 && v <= 122) || (v >= 65 && v <= 90) || (v >= 48 && v <= 57) || v == 45 || v == 95
         }
     }
 
