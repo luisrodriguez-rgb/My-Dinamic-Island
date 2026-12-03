@@ -330,7 +330,7 @@ public struct GlassCardModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .fill(
                         Color.white.opacity(
-                            isHovered ? 0.115 : (isHighlighted ? 0.085 : 0.060)
+                            isHovered ? 0.095 : (isHighlighted ? 0.072 : 0.055)
                         )
                     )
                     .overlay {
@@ -338,13 +338,13 @@ public struct GlassCardModifier: ViewModifier {
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(isHovered ? 0.26 : 0.14),
-                                        Color.white.opacity(0.05)
+                                        Color.white.opacity(isHovered ? 0.22 : 0.11),
+                                        Color.white.opacity(0.04)
                                     ],
                                     startPoint: .topLeading,
                                     endPoint: .bottomTrailing
                                 ),
-                                lineWidth: 0.8
+                                lineWidth: 0.7
                             )
                     }
             }

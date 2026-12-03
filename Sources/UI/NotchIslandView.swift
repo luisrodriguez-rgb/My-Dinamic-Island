@@ -26,7 +26,7 @@ public struct NotchIslandView: View {
     private let onCollapse: () -> Void
 
     public static let expandedWidth: CGFloat = 432
-    public static let collapsedWingWidth: CGFloat = 24
+    public static let collapsedWingWidth: CGFloat = 20
     public static let canvasHorizontalPadding: CGFloat = 20
     public static let canvasBottomPadding: CGFloat = 28
 
@@ -55,20 +55,19 @@ public struct NotchIslandView: View {
         }()
         let errorBannerHeight: CGFloat = viewModel.startupError == nil ? 0 : 44
         let mediaStripHeight: CGFloat = viewModel.primaryMediaTab == nil ? 0 : 88
-        let footerHeight: CGFloat = 42
-        let dividers: CGFloat = 4 + (mediaStripHeight > 0 ? 1 : 0) + (permissionBannerHeight > 0 ? 1 : 0) + (errorBannerHeight > 0 ? 1 : 0)
-        return topClearance + headerHeight + permissionBannerHeight + errorBannerHeight + mediaStripHeight + footerHeight + dividers
+        let dividers: CGFloat = 2 + (mediaStripHeight > 0 ? 1 : 0) + (permissionBannerHeight > 0 ? 1 : 0) + (errorBannerHeight > 0 ? 1 : 0)
+        return topClearance + headerHeight + permissionBannerHeight + errorBannerHeight + mediaStripHeight + dividers
     }
 
     public static func idealExpandedHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
         let nonScrollHeight = nonScrollExpandedHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
         let scrollHeight = idealScrollHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
-        return min(540, max(250, nonScrollHeight + scrollHeight))
+        return min(520, max(220, nonScrollHeight + scrollHeight))
     }
 
     public static func idealScrollHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
         let nonScrollHeight = nonScrollExpandedHeight(for: viewModel, notchHeight: notchHeight, hasPhysicalNotch: hasPhysicalNotch)
-        let maxBudget = min(290, max(72, 540 - nonScrollHeight))
+        let maxBudget = min(310, max(72, 520 - nonScrollHeight))
 
         let safariBannerHeight: CGFloat = {
             switch viewModel.safariStatus {
@@ -76,12 +75,10 @@ public struct NotchIslandView: View {
             case .inactive, .connected: return 0
             }
         }()
-        let appsBlock: CGFloat = 18 + (viewModel.apps.isEmpty ? 54 : CGFloat(viewModel.apps.count) * 48)
-        let tabsRowsHeight: CGFloat = viewModel.tabs.reduce(0) { partial, tab in
-            partial + (tab.supportsPlaybackControls ? 86 : 48)
-        }
+        let appsBlock: CGFloat = 18 + (viewModel.apps.isEmpty ? 54 : CGFloat(viewModel.apps.count) * 46)
+        let tabsRowsHeight: CGFloat = CGFloat(viewModel.tabs.count) * 46
         let tabsBlock: CGFloat = 18 + safariBannerHeight + (viewModel.tabs.isEmpty ? 54 : tabsRowsHeight)
-        let total = appsBlock + tabsBlock + 30
+        let total = appsBlock + tabsBlock + 26
         return min(maxBudget, max(72, total))
     }
 
@@ -127,21 +124,45 @@ public struct NotchIslandView: View {
             }
             .frame(width: targetWidth, height: targetHeight, alignment: .top)
             .background {
-                if showGlassSurface {
+                if isExpanded {
+                    let obsidianBody = Color(red: 0.043, green: 0.047, blue: 0.063)
+                    let topStop = max(0.08, min(0.24, notchSize.height / max(1, targetHeight)))
                     ZStack {
-                        LiquidGlassSurface(
-                            shape: islandShape,
-                            material: .hudWindow,
-                            tintOpacity: isExpanded ? 0.42 : 0.86,
-                            borderOpacity: isExpanded ? 1.0 : 0.28
-                        )
+                        islandShape
+                            .fill(
+                                LinearGradient(
+                                    stops: [
+                                        .init(color: .black, location: 0),
+                                        .init(color: .black, location: topStop),
+                                        .init(color: obsidianBody, location: min(1.0, topStop + 0.18)),
+                                        .init(color: obsidianBody, location: 1.0)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            )
 
-                        if hasActiveAudio && hasPhysicalNotch && !isExpanded {
-                            // Keep hardware camera region optically black under the wings seam.
-                            Rectangle()
-                                .fill(Color.black.opacity(0.96))
-                                .frame(width: notchSize.width, height: notchSize.height)
-                        }
+                        islandShape
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        Color.white.opacity(hasPhysicalNotch ? 0.03 : 0.14),
+                                        Color.white.opacity(0.11),
+                                        Color.white.opacity(0.07)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.8
+                            )
+                    }
+                } else if showGlassSurface {
+                    ZStack {
+                        islandShape
+                            .fill(Color.black)
+
+                        islandShape
+                            .strokeBorder(Color.white.opacity(0.12), lineWidth: 0.6)
                     }
                 } else {
                     islandShape
@@ -165,9 +186,9 @@ public struct NotchIslandView: View {
             }
             .clipShape(islandShape)
             .shadow(
-                color: isExpanded ? Color.black.opacity(0.42) : .clear,
-                radius: isExpanded ? 18 : 0,
-                y: isExpanded ? 8 : 0
+                color: isExpanded ? Color.black.opacity(0.55) : .clear,
+                radius: isExpanded ? 22 : 0,
+                y: isExpanded ? 10 : 0
             )
             .animation(
                 isExpanded ? nil : .spring(response: 0.34, dampingFraction: 0.84),
@@ -238,26 +259,32 @@ public struct NotchIslandView: View {
 
     @ViewBuilder
     private var collapsedLeftWing: some View {
-        if let mediaTab = viewModel.primaryMediaTab,
-           let url = (mediaTab.artworkUrl ?? mediaTab.favIconUrl).flatMap(SafeFaviconValidator.sanitizedURL) {
-            SafeFaviconImage(url: url) {
-                Image(systemName: "music.note")
-                    .font(.system(size: 10.5, weight: .semibold))
+        let wingShape = RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+        Group {
+            if let mediaTab = viewModel.primaryMediaTab,
+               let url = (mediaTab.artworkUrl ?? mediaTab.favIconUrl).flatMap(SafeFaviconValidator.sanitizedURL) {
+                SafeFaviconImage(url: url) {
+                    Image(systemName: "music.note")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(.cyan)
+                }
+            } else if let appIcon = viewModel.primaryActiveAppIcon {
+                Image(nsImage: appIcon)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                Image(systemName: "waveform")
+                    .font(.system(size: 9.5, weight: .semibold))
                     .foregroundStyle(.cyan)
             }
-            .frame(width: 16, height: 16)
-            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        } else if let appIcon = viewModel.primaryActiveAppIcon {
-            Image(nsImage: appIcon)
-                .resizable()
-                .interpolation(.high)
-                .aspectRatio(contentMode: .fit)
-                .frame(width: 16, height: 16)
-                .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
-        } else {
-            Image(systemName: "waveform")
-                .font(.system(size: 10.5, weight: .semibold))
-                .foregroundStyle(.cyan)
+        }
+        .frame(width: 16, height: 16)
+        .background(Color.white.opacity(0.06))
+        .clipShape(wingShape)
+        .overlay {
+            wingShape
+                .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.5)
         }
     }
 
@@ -340,12 +367,6 @@ public struct NotchIslandView: View {
                                 onToggleMute: {
                                     viewModel.toggleTabMute(tab: tab)
                                 },
-                                onTogglePlayPause: {
-                                    viewModel.toggleTabPlayPause(tab: tab)
-                                },
-                                onSeekBy: { delta in
-                                    viewModel.seekTab(tab: tab, deltaSeconds: delta)
-                                },
                                 onFocusTab: {
                                     viewModel.focusTab(tab: tab)
                                 }
@@ -354,7 +375,8 @@ public struct NotchIslandView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.top, 10)
+                .padding(.bottom, 12)
             }
             .frame(
                 minHeight: 72,
@@ -364,14 +386,32 @@ public struct NotchIslandView: View {
                     hasPhysicalNotch: hasPhysicalNotch
                 )
             )
-
-            Divider().overlay(Color.white.opacity(0.08))
-
-            footerBar
-                .padding(.horizontal, 16)
-                .padding(.vertical, 8)
         }
         .frame(width: Self.expandedWidth)
+        .background {
+            // Keep global panel shortcuts active cleanly without cluttering the header or footer.
+            HStack(spacing: 0) {
+                Button("") {
+                    if viewModel.hasControllableItems {
+                        viewModel.resetAll()
+                    }
+                }
+                .keyboardShortcut("0", modifiers: .command)
+
+                Button("") {
+                    viewModel.refresh()
+                }
+                .keyboardShortcut("r", modifiers: .command)
+
+                Button("") {
+                    NSApplication.shared.terminate(nil)
+                }
+                .keyboardShortcut("q", modifiers: .command)
+            }
+            .opacity(0.001)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+        }
     }
 
     private var headerBar: some View {
@@ -401,17 +441,6 @@ public struct NotchIslandView: View {
 
             Spacer(minLength: 4)
 
-            Text("⌃⌥M")
-                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5)
-                .padding(.vertical, 2)
-                .background(
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
-                )
-                .help("Atajo global para mostrar/ocultar desde cualquier escritorio")
-
             Button {
                 viewModel.toggleMuteAll()
             } label: {
@@ -424,15 +453,66 @@ public struct NotchIslandView: View {
             .keyboardShortcut("m", modifiers: .command)
             .help(viewModel.isAnyUnmuted ? "Silenciar todo (⌘M)" : "Reactivar todo (⌘M)")
 
-            Button {
-                viewModel.refresh()
+            Menu {
+                Button {
+                    viewModel.resetAll()
+                } label: {
+                    Label("Restablecer todo (⌘0)", systemImage: "arrow.counterclockwise")
+                }
+                .disabled(!viewModel.hasControllableItems)
+
+                Button {
+                    viewModel.refresh()
+                } label: {
+                    Label("Actualizar canales (⌘R)", systemImage: "arrow.clockwise")
+                }
+
+                Divider()
+
+                Button {
+                    viewModel.openSystemAudioPermissions()
+                } label: {
+                    Label("Permisos de audio del sistema…", systemImage: "lock.shield")
+                }
+
+                Button {
+                    viewModel.openAutomationPermissions()
+                } label: {
+                    Label("Permisos de automatización (Safari)…", systemImage: "safari")
+                }
+
+                Button {
+                    viewModel.resetPinnedExtensions()
+                } label: {
+                    Label("Restablecer extensión vinculada", systemImage: "puzzlepiece.extension")
+                }
+
+                Divider()
+
+                Button(role: .destructive) {
+                    NSApplication.shared.terminate(nil)
+                } label: {
+                    Label("Salir de My-Sound (⌘Q)", systemImage: "power")
+                }
             } label: {
-                Image(systemName: "arrow.clockwise")
-                    .font(.system(size: 11.5, weight: .medium))
+                Image(systemName: "ellipsis")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.white.opacity(0.88))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.white.opacity(0.08))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.14), lineWidth: 0.6)
+                            )
+                    )
             }
-            .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
-            .keyboardShortcut("r", modifiers: .command)
-            .help("Actualizar canales (⌘R)")
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .pointingHandCursor()
+            .help("Más opciones (Restablecer, Permisos, Salir)")
 
             Button(action: onCollapse) {
                 Image(systemName: "chevron.up")
@@ -474,7 +554,7 @@ public struct NotchIslandView: View {
 
     private func mediaControlStrip(for tab: BrowserTab) -> some View {
         let artworkURL = (tab.artworkUrl ?? tab.favIconUrl).flatMap(SafeFaviconValidator.sanitizedURL)
-        let title = (tab.mediaTitle?.isEmpty == false ? tab.mediaTitle : nil) ?? tab.title
+        let title = (tab.mediaTitle?.isEmpty == false ? tab.mediaTitle : nil) ?? (tab.cleanTitle.isEmpty ? tab.title : tab.cleanTitle)
         let subtitle = (tab.mediaArtist?.isEmpty == false ? tab.mediaArtist : nil) ?? tab.displayDomain ?? tab.browserName
         let playing = tab.isPlaying ?? tab.audible
         let mediaTabs = viewModel.mediaTabs
@@ -712,37 +792,6 @@ public struct NotchIslandView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
         .glassCard(cornerRadius: 10)
-    }
-
-    private var footerBar: some View {
-        HStack(spacing: 8) {
-            Button("Restablecer todo") {
-                viewModel.resetAll()
-            }
-            .buttonStyle(GlassPillButtonStyle())
-            .font(.system(size: 11, weight: .medium))
-            .disabled(!viewModel.hasControllableItems)
-            .keyboardShortcut("0", modifiers: .command)
-            .help("Restablece todas las apps y pestañas al 100% (⌘0)")
-
-            Button("Permisos") {
-                viewModel.openSystemAudioPermissions()
-            }
-            .buttonStyle(GlassPillButtonStyle())
-            .font(.system(size: 11))
-            .foregroundStyle(.secondary)
-
-            Spacer()
-
-            Button("Salir") {
-                NSApplication.shared.terminate(nil)
-            }
-            .buttonStyle(GlassPillButtonStyle())
-            .font(.system(size: 11, weight: .medium))
-            .foregroundStyle(.secondary)
-            .keyboardShortcut("q", modifiers: .command)
-            .help("Cerrar My-Sound y liberar todos los taps (⌘Q)")
-        }
     }
 
     private static func formatDuration(_ seconds: Double) -> String {
