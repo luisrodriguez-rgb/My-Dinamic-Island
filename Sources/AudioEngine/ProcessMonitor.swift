@@ -324,8 +324,8 @@ final class ProcessMonitor: @unchecked Sendable {
         let leafBundleID = nonEmpty(leafApp?.bundleIdentifier) ?? coreAudioBundleID
 
         var rootPID = pid
-        var chosenApp: NSRunningApplication? = leafApp
-        var fallbackApp: NSRunningApplication? = leafApp
+        var chosenApp: NSRunningApplication? = nil
+        var fallbackApp: NSRunningApplication? = nil
         var fallbackPID: pid_t = pid
 
         var currentPID = pid
@@ -359,35 +359,37 @@ final class ProcessMonitor: @unchecked Sendable {
             currentPID = ppid
         }
 
-        if chosenApp == nil || (chosenApp === leafApp && leafApp?.activationPolicy != .regular && fallbackApp !== leafApp) {
-            if let fallbackApp,
-               shouldGroup(
-                   leafApp: leafApp,
-                   leafBundleID: leafBundleID,
-                   leafExecPath: leafExecPath,
-                   under: fallbackApp
-               ) {
-                chosenApp = fallbackApp
-                rootPID = fallbackPID
-            }
+        if chosenApp == nil,
+           let fallbackApp,
+           shouldGroup(
+               leafApp: leafApp,
+               leafBundleID: leafBundleID,
+               leafExecPath: leafExecPath,
+               under: fallbackApp
+           ) {
+            chosenApp = fallbackApp
+            rootPID = fallbackPID
+        }
+
+        // For launchd-parented XPC helpers (e.g. WebKit.GPU / WebContent for Safari, Mail, Notes),
+        // consult macOS process responsibility so we map strictly to the true owning app.
+        if chosenApp == nil,
+           let responsiblePID = Self.responsiblePID(for: pid),
+           responsiblePID > 1,
+           responsiblePID != pid,
+           let responsibleApp = NSRunningApplication(processIdentifier: responsiblePID),
+           responsibleApp.activationPolicy == .regular,
+           let respBundleID = nonEmpty(responsibleApp.bundleIdentifier),
+           !Self.launcherBundleIDs.contains(respBundleID) {
+            chosenApp = responsibleApp
+            rootPID = responsiblePID
+        }
+
+        if chosenApp == nil {
+            chosenApp = leafApp
         }
 
         let resolvedBundleID = nonEmpty(chosenApp?.bundleIdentifier) ?? coreAudioBundleID
-        if chosenApp?.activationPolicy != .regular,
-           Self.isWebKitAudioHelper(bundleID: resolvedBundleID ?? leafBundleID, executablePath: leafExecPath) {
-            let safariBundleID = (leafExecPath?.contains("Safari Technology Preview") == true)
-                ? "com.apple.SafariTechnologyPreview"
-                : "com.apple.Safari"
-            if let safariApp = NSRunningApplication.runningApplications(withBundleIdentifier: safariBundleID).first {
-                return ResolvedApplication(
-                    id: safariBundleID,
-                    pid: safariApp.processIdentifier,
-                    name: nonEmpty(safariApp.localizedName) ?? "Safari",
-                    bundleIdentifier: safariBundleID
-                )
-            }
-        }
-
         let canonicalID = resolvedBundleID ?? "pid:\(rootPID)"
         let resolvedName = nonEmpty(chosenApp?.localizedName)
             ?? fallbackProcessName(forPID: rootPID, bundleID: resolvedBundleID)
@@ -400,14 +402,14 @@ final class ProcessMonitor: @unchecked Sendable {
         )
     }
 
-    internal static func isWebKitAudioHelper(bundleID: String?, executablePath: String?) -> Bool {
-        if let bundleID, bundleID.hasPrefix("com.apple.WebKit.") {
-            return true
+    internal static func responsiblePID(for pid: pid_t) -> pid_t? {
+        typealias ResponsibilityFn = @convention(c) (pid_t) -> pid_t
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else {
+            return nil
         }
-        if let executablePath, executablePath.contains("WebKit.framework") {
-            return true
-        }
-        return false
+        let fn = unsafeBitCast(sym, to: ResponsibilityFn.self)
+        let owner = fn(pid)
+        return owner > 0 ? owner : nil
     }
 
     private func shouldGroup(
