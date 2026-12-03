@@ -28,6 +28,56 @@ export interface TabSnapshotInput {
 
 const BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 15000] as const;
 const GAIN_EPSILON = 0.0005;
+const MAX_HTTPS_FAVICON_CHARS = 2048;
+const MAX_DATA_FAVICON_CHARS = 65536;
+const ALLOWED_DATA_IMAGE_PREFIXES = [
+  "data:image/png;",
+  "data:image/jpeg;",
+  "data:image/jpg;",
+  "data:image/webp;",
+  "data:image/gif;",
+  "data:image/x-icon;",
+  "data:image/vnd.microsoft.icon;",
+] as const;
+
+/**
+ * Sanitizes a tab favicon URL to prevent oversized WebSocket payloads and unsafe schemes/SSRF.
+ */
+export function sanitizeFaviconUrl(raw?: string | null): string | null {
+  if (typeof raw !== "string") {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (lower.startsWith("data:")) {
+    if (trimmed.length > MAX_DATA_FAVICON_CHARS) {
+      return null;
+    }
+    return ALLOWED_DATA_IMAGE_PREFIXES.some((prefix) => lower.startsWith(prefix)) ? trimmed : null;
+  }
+  if (!lower.startsWith("https://") || trimmed.length > MAX_HTTPS_FAVICON_CHARS) {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    if (
+      parsed.protocol !== "https:" ||
+      host.length === 0 ||
+      host === "localhost" ||
+      host.endsWith(".local") ||
+      host.endsWith(".localhost")
+    ) {
+      return null;
+    }
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Clamps gain to [0.0, 2.0], falling back to unity (1.0) for non-finite inputs.
@@ -105,7 +155,7 @@ export function mergeWireTabs(
       windowId: typeof tab.windowId === "number" ? tab.windowId : null,
       title,
       url: typeof tab.url === "string" ? tab.url : null,
-      favIconUrl: typeof tab.favIconUrl === "string" ? tab.favIconUrl : null,
+      favIconUrl: sanitizeFaviconUrl(tab.favIconUrl),
       audible: tab.audible === true,
       gain: clampGain(state?.gain ?? GAIN_UNITY),
       muted: state?.muted ?? tab.mutedInfo?.muted === true,

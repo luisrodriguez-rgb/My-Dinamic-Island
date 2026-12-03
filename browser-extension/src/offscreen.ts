@@ -4,17 +4,50 @@ interface TabAudioPipeline {
   context: AudioContext;
   source: MediaStreamAudioSourceNode;
   gainNode: GainNode;
+  shaperNode: WaveShaperNode;
   stream: MediaStream;
 }
 
 const GAIN_RAMP_TIME_CONSTANT_SEC = 0.015;
+const SOFT_CLIP_KNEE = 0.85;
+const SOFT_CLIP_HEADROOM = 0.15;
+const SOFT_CLIP_CURVE_SAMPLES = 4097;
+
 const pipelines = new Map<number, TabAudioPipeline>();
+
+const softClipCurve: Float32Array<ArrayBuffer> = (() => {
+  const buffer = new ArrayBuffer(SOFT_CLIP_CURVE_SAMPLES * Float32Array.BYTES_PER_ELEMENT);
+  const curve = new Float32Array(buffer);
+  const mid = (SOFT_CLIP_CURVE_SAMPLES - 1) / 2;
+  // Map WaveShaper input domain [-2.0, 2.0] into smooth soft-clipped [-1.0, 1.0].
+  for (let i = 0; i < SOFT_CLIP_CURVE_SAMPLES; i += 1) {
+    const x = ((i - mid) / mid) * 2.0;
+    const absX = Math.abs(x);
+    if (absX <= SOFT_CLIP_KNEE) {
+      curve[i] = x;
+    } else {
+      const shaped = SOFT_CLIP_KNEE + SOFT_CLIP_HEADROOM * Math.tanh((absX - SOFT_CLIP_KNEE) / SOFT_CLIP_HEADROOM);
+      curve[i] = Math.sign(x) * Math.min(1.0, shaped);
+    }
+  }
+  return curve;
+})();
 
 function isOffscreenRequest(message: unknown): message is OffscreenRequest {
   return (
     typeof message === "object" &&
     message !== null &&
     (message as { target?: unknown }).target === "offscreen"
+  );
+}
+
+function updateSoftClipState(pipeline: TabAudioPipeline, gain: number): void {
+  // WaveShaperNode maps [-1.0, 1.0] input as [-2.0, 2.0] via curve; keep gain at gain * 0.5 continuously
+  // so crossing 100% never swaps curves or causes +/-6 dB volume jumps.
+  pipeline.gainNode.gain.setTargetAtTime(
+    gain * 0.5,
+    pipeline.context.currentTime,
+    GAIN_RAMP_TIME_CONSTANT_SEC
   );
 }
 
@@ -36,6 +69,7 @@ async function releaseTabPipeline(tabId: number): Promise<void> {
   try {
     pipeline.source.disconnect();
     pipeline.gainNode.disconnect();
+    pipeline.shaperNode.disconnect();
   } catch {
     // Ignore disconnect errors on torn-down audio graph.
   }
@@ -53,11 +87,7 @@ async function applyGainToPipeline(pipeline: TabAudioPipeline, gain: number): Pr
   if (pipeline.context.state === "suspended") {
     await pipeline.context.resume();
   }
-  pipeline.gainNode.gain.setTargetAtTime(
-    gain,
-    pipeline.context.currentTime,
-    GAIN_RAMP_TIME_CONSTANT_SEC
-  );
+  updateSoftClipState(pipeline, gain);
 }
 
 async function captureAndSetGain(tabId: number, streamId: string, gain: number): Promise<void> {
@@ -77,41 +107,73 @@ async function captureAndSetGain(tabId: number, streamId: string, gain: number):
     constraints as unknown as MediaStreamConstraints
   );
 
-  const context = new AudioContext({ latencyHint: "interactive" });
-  const source = context.createMediaStreamSource(stream);
-  const gainNode = context.createGain();
-  // Set initial gain synchronously before connecting destination so muted/attenuated tabs never burst at 100%.
-  gainNode.gain.setValueAtTime(gain, context.currentTime);
+  let context: AudioContext | null = null;
+  let source: MediaStreamAudioSourceNode | null = null;
+  let gainNode: GainNode | null = null;
+  let shaperNode: WaveShaperNode | null = null;
 
-  source.connect(gainNode);
-  gainNode.connect(context.destination);
+  try {
+    context = new AudioContext({ latencyHint: "interactive" });
+    source = context.createMediaStreamSource(stream);
+    gainNode = context.createGain();
+    shaperNode = context.createWaveShaper();
+    shaperNode.curve = softClipCurve;
+    shaperNode.oversample = "2x";
 
-  const pipeline: TabAudioPipeline = { context, source, gainNode, stream };
-  pipelines.set(tabId, pipeline);
+    // Configure initial gain synchronously before connecting destination so muted/attenuated tabs never burst.
+    gainNode.gain.setValueAtTime(gain * 0.5, context.currentTime);
 
-  for (const track of stream.getAudioTracks()) {
-    track.addEventListener(
-      "ended",
-      () => {
-        if (pipelines.get(tabId) !== pipeline) {
-          return;
-        }
-        void releaseTabPipeline(tabId).then(() => {
-          chrome.runtime
-            .sendMessage({
-              target: "background",
-              action: "OFFSCREEN_TAB_ENDED",
-              tabId,
-            })
-            .catch(() => {});
-        });
-      },
-      { once: true }
-    );
-  }
+    source.connect(gainNode);
+    gainNode.connect(shaperNode);
+    shaperNode.connect(context.destination);
 
-  if (pipeline.context.state === "suspended") {
-    await pipeline.context.resume();
+    if (context.state === "suspended") {
+      await context.resume();
+    }
+
+    const pipeline: TabAudioPipeline = { context, source, gainNode, shaperNode, stream };
+    pipelines.set(tabId, pipeline);
+
+    for (const track of stream.getAudioTracks()) {
+      track.addEventListener(
+        "ended",
+        () => {
+          if (pipelines.get(tabId) !== pipeline) {
+            return;
+          }
+          void releaseTabPipeline(tabId).then(() => {
+            chrome.runtime
+              .sendMessage({
+                target: "background",
+                action: "OFFSCREEN_TAB_ENDED",
+                tabId,
+              })
+              .catch(() => {});
+          });
+        },
+        { once: true }
+      );
+    }
+  } catch (error) {
+    pipelines.delete(tabId);
+    for (const track of stream.getTracks()) {
+      try {
+        track.stop();
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+    try {
+      source?.disconnect();
+      gainNode?.disconnect();
+      shaperNode?.disconnect();
+    } catch {
+      // Ignore cleanup failure.
+    }
+    if (context && context.state !== "closed") {
+      await context.close().catch(() => {});
+    }
+    throw error;
   }
 }
 

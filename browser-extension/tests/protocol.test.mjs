@@ -13,6 +13,7 @@ import {
   mergeWireTabs,
   nextBackoffMs,
   parseServerMessage,
+  sanitizeFaviconUrl,
   shouldTrackTab,
 } from "../dist/gainLogic.js";
 
@@ -244,6 +245,14 @@ test("detectBrowserName, isGestureRequiredError, and isCapturableTabUrl identify
   assert.equal(isCapturableTabUrl("https://www.youtube.com/watch?v=123"), true);
   assert.equal(isCapturableTabUrl("chrome://extensions"), false);
   assert.equal(isCapturableTabUrl("about:blank"), false);
+
+  // sanitizeFaviconUrl prevents SSRF/oversized payloads
+  assert.equal(sanitizeFaviconUrl("https://www.youtube.com/favicon.ico"), "https://www.youtube.com/favicon.ico");
+  assert.equal(sanitizeFaviconUrl("http://127.0.0.1/icon.png"), null);
+  assert.equal(sanitizeFaviconUrl("https://localhost/icon.png"), null);
+  assert.equal(sanitizeFaviconUrl("data:image/svg+xml,<svg></svg>"), null);
+  assert.equal(sanitizeFaviconUrl("data:image/png;base64," + "A".repeat(70000)), null);
+  assert.equal(sanitizeFaviconUrl("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
 });
 
 test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG icons", () => {

@@ -33,8 +33,34 @@ const NEEDS_ACTIVATION_MESSAGE =
 
 const tabRecords = new Map<number, TabAudioRecord>();
 const tabOperationQueues = new Map<number, Promise<void>>();
-const pendingVolumeByTab = new Map<number, number>();
+const pendingVolumeByTab = new Map<number, { gain: number; generation: number }>();
 const activeVolumeFlushers = new Set<number>();
+const tabGenerations = new Map<number, number>();
+const suppressNativeMuteCounts = new Map<number, number>();
+
+function getTabGeneration(tabId: number): number {
+  return tabGenerations.get(tabId) ?? 0;
+}
+
+function bumpTabGeneration(tabId: number): number {
+  const next = getTabGeneration(tabId) + 1;
+  tabGenerations.set(tabId, next);
+  return next;
+}
+
+async function setChromeTabMutedSuppressed(tabId: number, muted: boolean): Promise<void> {
+  const count = (suppressNativeMuteCounts.get(tabId) ?? 0) + 1;
+  suppressNativeMuteCounts.set(tabId, count);
+  setTimeout(() => {
+    const remaining = suppressNativeMuteCounts.get(tabId) ?? 0;
+    if (remaining > 1) {
+      suppressNativeMuteCounts.set(tabId, remaining - 1);
+    } else {
+      suppressNativeMuteCounts.delete(tabId);
+    }
+  }, 1500);
+  await chrome.tabs.update(tabId, { muted }).catch(() => {});
+}
 
 let clientId = "";
 let browserName = "Chrome";
@@ -224,8 +250,8 @@ function scheduleTabsUpdate(): void {
 
 async function captureAndApplyGain(tabId: number, record: TabAudioRecord): Promise<void> {
   await ensureOffscreenDocument();
-  // Ensure native Chrome tab mute does not doubly mute an active GainNode pipeline.
-  await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+  // Ensure native Chrome tab mute does not doubly mute an active GainNode pipeline without clobbering `record.muted`.
+  await setChromeTabMutedSuppressed(tabId, false);
   const streamId = await getTabMediaStreamId(tabId);
   const effectiveGain = computeEffectiveGain(record.gain, record.muted);
   const response = await sendToOffscreen({
@@ -261,8 +287,16 @@ async function applyCaptureFailure(
   }
 }
 
-async function applySingleVolumeUpdate(tabId: number, rawGain: number): Promise<void> {
+async function applySingleVolumeUpdate(
+  tabId: number,
+  rawGain: number,
+  capturedGeneration: number
+): Promise<void> {
   await enqueueTabOperation(tabId, async () => {
+    if (getTabGeneration(tabId) !== capturedGeneration) {
+      return;
+    }
+
     const tab = await chrome.tabs.get(tabId).catch(() => null);
     if (!tab) {
       tabRecords.delete(tabId);
@@ -320,7 +354,8 @@ async function applySingleVolumeUpdate(tabId: number, rawGain: number): Promise<
 }
 
 async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
-  pendingVolumeByTab.set(tabId, clampGain(rawGain));
+  const generation = getTabGeneration(tabId);
+  pendingVolumeByTab.set(tabId, { gain: clampGain(rawGain), generation });
   if (activeVolumeFlushers.has(tabId)) {
     return;
   }
@@ -328,9 +363,9 @@ async function handleSetVolume(tabId: number, rawGain: number): Promise<void> {
   activeVolumeFlushers.add(tabId);
   try {
     while (pendingVolumeByTab.has(tabId)) {
-      const nextGain = pendingVolumeByTab.get(tabId)!;
+      const pending = pendingVolumeByTab.get(tabId)!;
       pendingVolumeByTab.delete(tabId);
-      await applySingleVolumeUpdate(tabId, nextGain);
+      await applySingleVolumeUpdate(tabId, pending.gain, pending.generation);
     }
   } finally {
     activeVolumeFlushers.delete(tabId);
@@ -358,11 +393,11 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
       });
       if (!response.ok) {
         record.captureState = "idle";
-        await chrome.tabs.update(tabId, { muted }).catch(() => {});
+        await setChromeTabMutedSuppressed(tabId, muted);
       }
     } else {
       // Native Chrome tab mute works immediately even when tabCapture has not been activated yet.
-      await chrome.tabs.update(tabId, { muted }).catch(() => {});
+      await setChromeTabMutedSuppressed(tabId, muted);
     }
 
     await persistTabRecords();
@@ -371,7 +406,13 @@ async function handleSetMute(tabId: number, muted: boolean): Promise<void> {
 }
 
 async function handleResetTab(tabId: number): Promise<void> {
+  pendingVolumeByTab.delete(tabId);
+  bumpTabGeneration(tabId);
+
   await enqueueTabOperation(tabId, async () => {
+    pendingVolumeByTab.delete(tabId);
+    bumpTabGeneration(tabId);
+
     const resetRecord: TabAudioRecord = {
       gain: GAIN_UNITY,
       muted: false,
@@ -379,7 +420,7 @@ async function handleResetTab(tabId: number): Promise<void> {
       errorMessage: null,
     };
 
-    await chrome.tabs.update(tabId, { muted: false }).catch(() => {});
+    await setChromeTabMutedSuppressed(tabId, false);
     if (await hasOffscreenDocument()) {
       await sendToOffscreen({
         target: "offscreen",
@@ -724,6 +765,67 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   }
 });
 
+async function handleTabUpdated(
+  tabId: number,
+  changeInfo: chrome.tabs.TabChangeInfo,
+  tab: chrome.tabs.Tab
+): Promise<void> {
+  await ensureReady();
+
+  if (changeInfo.mutedInfo?.muted !== undefined && tabRecords.has(tabId)) {
+    const reason = changeInfo.mutedInfo.reason;
+    const suppressedCount = suppressNativeMuteCounts.get(tabId) ?? 0;
+
+    if (suppressedCount > 0) {
+      if (suppressedCount > 1) {
+        suppressNativeMuteCounts.set(tabId, suppressedCount - 1);
+      } else {
+        suppressNativeMuteCounts.delete(tabId);
+      }
+    } else if (reason !== "extension" && reason !== "capture") {
+      const record = tabRecords.get(tabId)!;
+      if (record.muted !== changeInfo.mutedInfo.muted) {
+        record.muted = changeInfo.mutedInfo.muted;
+        if (record.captureState === "active") {
+          void sendToOffscreen({
+            target: "offscreen",
+            action: "SET_GAIN",
+            tabId,
+            gain: computeEffectiveGain(record.gain, record.muted),
+          });
+        }
+        await persistTabRecords();
+        sendTabState(tabId, record);
+      }
+    }
+  }
+
+  if (tab.audible || tabRecords.has(tabId)) {
+    scheduleTabsUpdate();
+  }
+}
+
+async function handleTabRemoved(tabId: number): Promise<void> {
+  pendingVolumeByTab.delete(tabId);
+  bumpTabGeneration(tabId);
+  await ensureReady();
+
+  const hadRecord = tabRecords.delete(tabId);
+  if (hadRecord) {
+    await persistTabRecords();
+  }
+  await enqueueTabOperation(tabId, async () => {
+    if (await hasOffscreenDocument()) {
+      await sendToOffscreen({
+        target: "offscreen",
+        action: "RELEASE_TAB",
+        tabId,
+      });
+    }
+  });
+  scheduleTabsUpdate();
+}
+
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   const relevantChange =
     changeInfo.audible !== undefined ||
@@ -735,44 +837,11 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (!relevantChange) {
     return;
   }
-
-  if (changeInfo.mutedInfo?.muted !== undefined && tabRecords.has(tabId)) {
-    const record = tabRecords.get(tabId)!;
-    if (record.muted !== changeInfo.mutedInfo.muted) {
-      record.muted = changeInfo.mutedInfo.muted;
-      if (record.captureState === "active") {
-        void sendToOffscreen({
-          target: "offscreen",
-          action: "SET_GAIN",
-          tabId,
-          gain: computeEffectiveGain(record.gain, record.muted),
-        });
-      }
-      void persistTabRecords();
-      sendTabState(tabId, record);
-    }
-  }
-
-  if (tab.audible || tabRecords.has(tabId)) {
-    scheduleTabsUpdate();
-  }
+  void handleTabUpdated(tabId, changeInfo, tab);
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-  const hadRecord = tabRecords.delete(tabId);
-  if (hadRecord) {
-    void persistTabRecords();
-    void enqueueTabOperation(tabId, async () => {
-      if (await hasOffscreenDocument()) {
-        await sendToOffscreen({
-          target: "offscreen",
-          action: "RELEASE_TAB",
-          tabId,
-        });
-      }
-    });
-  }
-  scheduleTabsUpdate();
+  void handleTabRemoved(tabId);
 });
 
 chrome.tabs.onActivated.addListener(() => {
@@ -786,7 +855,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
   switch (message.action) {
     case "GET_STATUS": {
-      void buildPopupStatus(message.tabId).then((status) => sendResponse(status));
+      void buildPopupStatus(message.tabId)
+        .then((status) => sendResponse(status))
+        .catch(() => {
+          sendResponse({
+            connectionState,
+            endpoint: WS_ENDPOINT,
+            serverName,
+            capturedCount: 0,
+            audibleCount: 0,
+            activeTab: null,
+          } satisfies PopupStatusResponse);
+        });
       return true;
     }
 
@@ -801,21 +881,43 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             errorMessage: record.errorMessage,
             status,
           } satisfies ActivateTabResponse);
+        })
+        .catch(async (error: unknown) => {
+          const status = await buildPopupStatus(message.tabId).catch(() => ({
+            connectionState,
+            endpoint: WS_ENDPOINT,
+            serverName,
+            capturedCount: 0,
+            audibleCount: 0,
+            activeTab: null,
+          } satisfies PopupStatusResponse));
+          sendResponse({
+            ok: false,
+            captureState: "error",
+            errorMessage: error instanceof Error ? error.message : String(error),
+            status,
+          } satisfies ActivateTabResponse);
         });
       return true;
     }
 
     case "OFFSCREEN_TAB_ENDED": {
-      const record = tabRecords.get(message.tabId);
-      if (record && record.captureState === "active") {
-        record.captureState = "idle";
-        record.errorMessage = null;
-        void persistTabRecords();
-        sendTabState(message.tabId, record);
-        scheduleTabsUpdate();
-      }
-      sendResponse({ ok: true });
-      return false;
+      void ensureReady()
+        .then(async () => {
+          const record = tabRecords.get(message.tabId);
+          if (record && record.captureState === "active") {
+            record.captureState = "idle";
+            record.errorMessage = null;
+            await persistTabRecords();
+            sendTabState(message.tabId, record);
+            scheduleTabsUpdate();
+          }
+          sendResponse({ ok: true });
+        })
+        .catch(() => {
+          sendResponse({ ok: false });
+        });
+      return true;
     }
   }
 });
