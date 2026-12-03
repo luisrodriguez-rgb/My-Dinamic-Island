@@ -370,8 +370,9 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             return
         }
 
+        let dispatchedAt = ContinuousClock.now
         let result = scriptRunner(Self.jxaScript, payloadJSON)
-        handleScriptResult(result, wasPoll: false)
+        handleScriptResult(result, wasPoll: false, commandDispatchedAt: dispatchedAt)
     }
 
     private func performPollOnce(force: Bool = false) {
@@ -391,7 +392,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         }
 
         let result = scriptRunner(Self.jxaScript, Self.pollPayloadJSON)
-        handleScriptResult(result, wasPoll: true)
+        handleScriptResult(result, wasPoll: true, commandDispatchedAt: .now)
     }
 
     private func applyInactiveState() {
@@ -408,7 +409,11 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         safariStatusBroadcaster.sendIfChanged(.inactive)
     }
 
-    private func handleScriptResult(_ result: SafariScriptResult, wasPoll: Bool) {
+    private func handleScriptResult(
+        _ result: SafariScriptResult,
+        wasPoll: Bool,
+        commandDispatchedAt: ContinuousClock.Instant
+    ) {
         if let permissionStatus = classifyStderrPermission(result.stderr) {
             updateStatusOnly(permissionStatus, clearTabs: wasPoll)
             return
@@ -442,7 +447,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
                 } else {
                     nil
                 }
-                updateSingleTabFromCommand(singleTab, location: loc)
+                updateSingleTabFromCommand(singleTab, location: loc, dispatchedAt: commandDispatchedAt)
                 return
             }
             if let removedId = decoded.removedTabId {
@@ -498,11 +503,25 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         )
     }
 
-    private func updateSingleTabFromCommand(_ incoming: BrowserTab, location: TabLocation?) {
+    private func updateSingleTabFromCommand(
+        _ incoming: BrowserTab,
+        location: TabLocation?,
+        dispatchedAt: ContinuousClock.Instant
+    ) {
         lock.lock()
         var nextTabs = cachedTabs
         var updated = incoming
-        if let pending = pendingVolumeByTab[incoming.tabId] {
+        let hasPendingVolume = pendingVolumeByTab[incoming.tabId] != nil
+        let mutatedWhileInFlight = lastCommandTimeByTab[incoming.tabId].map { $0 > dispatchedAt } ?? false
+        if (hasPendingVolume || mutatedWhileInFlight),
+           let existingIndex = nextTabs.firstIndex(where: { $0.tabId == updated.tabId }) {
+            let prev = nextTabs[existingIndex]
+            updated.gain = prev.gain
+            updated.isMuted = prev.isMuted
+            updated.isPlaying = prev.isPlaying
+            updated.currentTime = prev.currentTime
+        }
+        if let pending = pendingVolumeByTab[updated.tabId] {
             updated.gain = pending.gain
             if let muted = pending.muted {
                 updated.isMuted = muted
@@ -719,9 +738,11 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             }
         }
 
-        _ = ioGroup.wait(timeout: .now() + 0.5)
-        try? outPipe.fileHandleForReading.close()
-        try? errPipe.fileHandleForReading.close()
+        let ioFinished = ioGroup.wait(timeout: .now() + 0.5) == .success
+        if ioFinished {
+            try? outPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForReading.close()
+        }
         let captured = captureBox.snapshot()
         let stdoutStr = String(data: captured.out, encoding: .utf8) ?? ""
         let stderrStr = timedOut ? "Safari script timed out" : (String(data: captured.err, encoding: .utf8) ?? "")
