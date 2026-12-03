@@ -32,6 +32,7 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     private let initialConnectionState: BridgeConnectionState
     private let tabBroadcaster: StreamBroadcaster<[BrowserTab]>
     private let connectionStateBroadcaster: StreamBroadcaster<BridgeConnectionState>
+    private let safariStatusBroadcaster: StreamBroadcaster<SafariBridgeStatus>
 
     private var tabs: [BrowserTab]
     private var actions: [RecordedAction] = []
@@ -39,17 +40,20 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
 
     public init(
         initialTabs: [BrowserTab] = [],
-        initialConnectionState: BridgeConnectionState = .listening(port: 48921, connectedClients: 0)
+        initialConnectionState: BridgeConnectionState = .listening(port: 48921, connectedClients: 0),
+        initialSafariStatus: SafariBridgeStatus = .inactive
     ) {
         self.initialConnectionState = initialConnectionState
         self.tabs = initialTabs
         self.tabBroadcaster = StreamBroadcaster(initialValue: initialTabs)
         self.connectionStateBroadcaster = StreamBroadcaster(initialValue: initialConnectionState)
+        self.safariStatusBroadcaster = StreamBroadcaster(initialValue: initialSafariStatus)
     }
 
     deinit {
         tabBroadcaster.finishAll()
         connectionStateBroadcaster.finishAll()
+        safariStatusBroadcaster.finishAll()
     }
 
     public var recordedActions: [RecordedAction] {
@@ -74,6 +78,12 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     public func setSimulatedConnectionState(_ state: BridgeConnectionState) {
         lock.lock()
         connectionStateBroadcaster.send(state)
+        lock.unlock()
+    }
+
+    public func setSimulatedSafariStatus(_ status: SafariBridgeStatus) {
+        lock.lock()
+        safariStatusBroadcaster.send(status)
         lock.unlock()
     }
 
@@ -201,6 +211,10 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
 
     public func connectionStateUpdates() -> AsyncStream<BridgeConnectionState> {
         connectionStateBroadcaster.stream()
+    }
+
+    public func safariStatusUpdates() -> AsyncStream<SafariBridgeStatus> {
+        safariStatusBroadcaster.stream()
     }
 
     private func mutateTab(

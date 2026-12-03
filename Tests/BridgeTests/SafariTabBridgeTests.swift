@@ -1,0 +1,326 @@
+import Foundation
+import Testing
+@testable import Bridge
+@testable import MySoundCore
+
+private func waitUntilCondition(
+    timeout: Duration = .seconds(2),
+    pollInterval: Duration = .milliseconds(15),
+    _ predicate: @escaping @Sendable () async -> Bool
+) async -> Bool {
+    let deadline = ContinuousClock.now + timeout
+    while ContinuousClock.now < deadline {
+        if await predicate() {
+            return true
+        }
+        try? await Task.sleep(for: pollInterval)
+    }
+    return await predicate()
+}
+
+private actor StreamBox<Value: Sendable> {
+    var values: [Value] = []
+
+    func append(_ value: Value) {
+        values.append(value)
+    }
+
+    var latest: Value? {
+        values.last
+    }
+}
+
+@Suite("SafariTabBridge & CompositeBridgeService")
+struct SafariTabBridgeTests {
+    @Test("Parses multi-tab Safari JXA snapshot (song + livestream) independently")
+    func multiTabParsingAndStatus() async throws {
+        let jxaJSON = #"""
+        {
+          "status": "ok",
+          "tabs": [
+            {
+              "tabId": 1001001,
+              "windowId": 12,
+              "tabIndex": 2,
+              "title": "Conjunto Chaney - Amor De Primavera",
+              "url": "https://www.youtube.com/watch?v=song1",
+              "favIconUrl": "https://www.youtube.com/favicon.ico",
+              "audible": true,
+              "gain": 0.45,
+              "muted": false,
+              "captureState": "idle",
+              "errorMessage": null,
+              "isPlaying": true,
+              "hasMedia": true,
+              "currentTime": 64.0,
+              "duration": 337.0,
+              "mediaTitle": "Amor De Primavera",
+              "mediaArtist": "Conjunto Chaney",
+              "artworkUrl": null
+            },
+            {
+              "tabId": 1001002,
+              "windowId": 12,
+              "tabIndex": 3,
+              "title": "LOS DE PETER EN VIVO",
+              "url": "https://www.youtube.com/watch?v=live2",
+              "favIconUrl": "https://www.youtube.com/favicon.ico",
+              "audible": true,
+              "gain": 1.4,
+              "muted": false,
+              "captureState": "active",
+              "errorMessage": null,
+              "isPlaying": true,
+              "hasMedia": true,
+              "currentTime": 120.0,
+              "duration": null,
+              "mediaTitle": "EN VIVO",
+              "mediaArtist": "Los De Peter",
+              "artworkUrl": null
+            }
+          ]
+        }
+        """#
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { true },
+            scriptRunner: { _, _ in
+                SafariScriptResult(exitCode: 0, stdout: jxaJSON, stderr: "")
+            }
+        )
+
+        let tabBox = StreamBox<[BrowserTab]>()
+        let statusBox = StreamBox<SafariBridgeStatus>()
+
+        let tabsStream = bridge.tabUpdates()
+        let statusStream = bridge.safariStatusUpdates()
+
+        let t1 = Task {
+            for await tabs in tabsStream {
+                await tabBox.append(tabs)
+            }
+        }
+        let t2 = Task {
+            for await status in statusStream {
+                await statusBox.append(status)
+            }
+        }
+        defer {
+            t1.cancel()
+            t2.cancel()
+        }
+
+        try bridge.start()
+
+        let receivedTabs = await waitUntilCondition {
+            let latest = await tabBox.latest ?? []
+            let status = await statusBox.latest
+            return latest.count == 2 && status == .connected(tabCount: 2)
+        }
+        #expect(receivedTabs)
+
+        let tabs = await tabBox.latest ?? []
+        #expect(tabs[0].clientId == SafariTabBridge.clientId)
+        #expect(tabs[0].browserName == "Safari")
+        #expect(tabs[0].tabId == 1001001)
+        #expect(tabs[0].supportsPlaybackControls == true)
+        #expect(tabs[0].supportsSeekControls == true)
+        #expect(abs(tabs[0].gain - 0.45) < 0.001)
+
+        #expect(tabs[1].tabId == 1001002)
+        #expect(tabs[1].captureState == .active)
+        #expect(tabs[1].supportsPlaybackControls == true)
+        #expect(tabs[1].supportsSeekControls == false)
+        #expect(abs(tabs[1].gain - 1.4) < 0.001)
+
+        bridge.stop()
+    }
+
+    @Test("Classifies JavaScript/Automation permission states and inactive Safari")
+    func permissionClassificationAndInactive() async throws {
+        let nextMode = LockValue(initial: SafariScriptResult(exitCode: 0, stdout: #"{"status":"needsJavaScriptPermission","tabs":[]}"#, stderr: ""))
+        let isRunning = LockValue(initial: true)
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { isRunning.get() },
+            scriptRunner: { _, _ in nextMode.get() }
+        )
+
+        let statusBox = StreamBox<SafariBridgeStatus>()
+        let stream = bridge.safariStatusUpdates()
+        let task = Task {
+            for await status in stream {
+                await statusBox.append(status)
+            }
+        }
+        defer { task.cancel() }
+
+        try bridge.start()
+
+        let sawJS = await waitUntilCondition {
+            await statusBox.latest == .needsJavaScriptPermission
+        }
+        #expect(sawJS)
+
+        nextMode.set(SafariScriptResult(exitCode: 1, stdout: "", stderr: "execution error: Not authorized to send Apple events to Safari. (-1743)"))
+        bridge.requestSync()
+        let sawAuto = await waitUntilCondition {
+            await statusBox.latest == .needsAutomationPermission
+        }
+        #expect(sawAuto)
+
+        isRunning.set(false)
+        bridge.requestSync()
+        let sawInactive = await waitUntilCondition {
+            await statusBox.latest == .inactive
+        }
+        #expect(sawInactive)
+
+        bridge.stop()
+    }
+
+    @Test("Optimistic commands clamp bounds and dispatch structured payloads")
+    func commandsClampAndDispatch() async throws {
+        let recordedPayloads = LockValue<[String]>(initial: [])
+        let initialJSON = #"{"status":"ok","tabs":[{"tabId":555,"windowId":7,"tabIndex":1,"title":"YT","url":"https://www.youtube.com/watch?v=1","audible":true,"gain":1.0,"muted":false,"captureState":"idle","isPlaying":true,"hasMedia":true,"currentTime":25.0,"duration":500.0}]}"#
+
+        let bridge = SafariTabBridge(
+            isSafariRunning: { true },
+            scriptRunner: { _, payloadJSON in
+                recordedPayloads.withLock { $0.append(payloadJSON) }
+                return SafariScriptResult(exitCode: 0, stdout: initialJSON, stderr: "")
+            }
+        )
+
+        let tabBox = StreamBox<[BrowserTab]>()
+        let stream = bridge.tabUpdates()
+        let task = Task {
+            for await tabs in stream {
+                await tabBox.append(tabs)
+            }
+        }
+        defer { task.cancel() }
+
+        try bridge.start()
+        let ready = await waitUntilCondition {
+            (await tabBox.latest ?? []).count == 1
+        }
+        #expect(ready)
+
+        bridge.setTabVolume(clientId: SafariTabBridge.clientId, tabId: 555, gain: 9.0)
+        bridge.seekTab(clientId: SafariTabBridge.clientId, tabId: 555, deltaSeconds: 999.0)
+        bridge.toggleTabPlayPause(clientId: SafariTabBridge.clientId, tabId: 555)
+        bridge.focusTab(clientId: SafariTabBridge.clientId, tabId: 555)
+
+        let dispatched = await waitUntilCondition {
+            let items = recordedPayloads.get()
+            return items.contains { $0.contains(#""action":"setVolume""#) && $0.contains(#""gain":2"#) } &&
+                items.contains { $0.contains(#""action":"seekBy""#) && $0.contains(#""deltaSeconds":300"#) } &&
+                items.contains { $0.contains(#""action":"togglePlayPause""#) } &&
+                items.contains { $0.contains(#""action":"focusTab""#) }
+        }
+        #expect(dispatched)
+
+        bridge.stop()
+    }
+
+    @Test("CompositeBridgeService merges tabs and routes commands exclusively by clientId")
+    func compositeBridgeMergingAndRouting() async throws {
+        let chromeTab = BrowserTab(
+            clientId: "chrome-1",
+            browserName: "Chrome",
+            tabId: 10,
+            windowId: 1,
+            title: "Chrome Tab",
+            url: "https://youtube.com",
+            audible: true
+        )
+        let safariTab = BrowserTab(
+            clientId: SafariTabBridge.clientId,
+            browserName: SafariTabBridge.browserName,
+            tabId: 1001001,
+            windowId: 2,
+            title: "Safari Tab",
+            url: "https://youtube.com",
+            audible: true
+        )
+
+        let wsMock = MockBridgeService(
+            initialTabs: [chromeTab],
+            initialConnectionState: .listening(port: 48921, connectedClients: 1)
+        )
+        let safariMock = MockBridgeService(
+            initialTabs: [safariTab],
+            initialSafariStatus: .connected(tabCount: 1)
+        )
+
+        let composite = CompositeBridgeService(websocketBridge: wsMock, safariBridge: safariMock)
+
+        let mergedBox = StreamBox<[BrowserTab]>()
+        let statusBox = StreamBox<SafariBridgeStatus>()
+        let t1 = Task {
+            for await tabs in composite.tabUpdates() {
+                await mergedBox.append(tabs)
+            }
+        }
+        let t2 = Task {
+            for await status in composite.safariStatusUpdates() {
+                await statusBox.append(status)
+            }
+        }
+        defer {
+            t1.cancel()
+            t2.cancel()
+        }
+
+        try composite.start()
+
+        let merged = await waitUntilCondition {
+            let latestTabs = await mergedBox.latest ?? []
+            let latestStatus = await statusBox.latest
+            return latestTabs.count == 2 && latestStatus == .connected(tabCount: 1)
+        }
+        #expect(merged)
+
+        composite.setTabVolume(clientId: "chrome-1", tabId: 10, gain: 0.4)
+        composite.setTabVolume(clientId: SafariTabBridge.clientId, tabId: 1001001, gain: 1.5)
+        composite.toggleTabPlayPause(clientId: SafariTabBridge.clientId, tabId: 1001001)
+        composite.requestSync()
+
+        #expect(wsMock.recordedActions.count == 1)
+        #expect(wsMock.recordedActions[0].clientId == "chrome-1")
+        #expect(safariMock.recordedActions.count == 2)
+        #expect(safariMock.recordedActions.allSatisfy { $0.clientId == SafariTabBridge.clientId })
+        #expect(wsMock.requestSyncCount == 1)
+        #expect(safariMock.requestSyncCount == 1)
+
+        composite.stop()
+    }
+}
+
+private final class LockValue<T>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: T
+
+    init(initial: T) {
+        self.value = initial
+    }
+
+    func get() -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: T) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
+
+    func withLock(_ body: (inout T) -> Void) {
+        lock.lock()
+        body(&value)
+        lock.unlock()
+    }
+}
