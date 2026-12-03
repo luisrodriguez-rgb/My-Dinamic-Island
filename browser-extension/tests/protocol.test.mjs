@@ -6,11 +6,13 @@ import { fileURLToPath } from "node:url";
 
 import {
   clampGain,
+  clampMediaSeconds,
   clampSeekDelta,
   computeEffectiveGain,
   detectBrowserName,
   isCapturableTabUrl,
   isGestureRequiredError,
+  isPublicHttpsUrl,
   mergeWireTabs,
   nextBackoffMs,
   parseServerMessage,
@@ -284,15 +286,29 @@ test("detectBrowserName, isGestureRequiredError, and isCapturableTabUrl identify
 
   assert.equal(isCapturableTabUrl("https://www.youtube.com/watch?v=123"), true);
   assert.equal(isCapturableTabUrl("chrome://extensions"), false);
+  assert.equal(isCapturableTabUrl("vivaldi://settings"), false);
+  assert.equal(isCapturableTabUrl("file:///tmp/test.mp4"), false);
   assert.equal(isCapturableTabUrl("about:blank"), false);
 
-  // sanitizeFaviconUrl prevents SSRF/oversized payloads
+  // sanitizeFaviconUrl & isPublicHttpsUrl block full IPv4/IPv6 private CIDRs & malformed payloads
   assert.equal(sanitizeFaviconUrl("https://www.youtube.com/favicon.ico"), "https://www.youtube.com/favicon.ico");
+  assert.equal(isPublicHttpsUrl("https://fonts.gstatic.com/icon.png"), true);
+  assert.equal(isPublicHttpsUrl("https://172.16.0.1/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://100.64.0.1/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://[::ffff:127.0.0.1]/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://[::ffff:7f00:1]/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://[fd00::1]/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://[fe80::1]/icon.png"), false);
+  assert.equal(isPublicHttpsUrl("https://[ff02::1]/icon.png"), false);
   assert.equal(sanitizeFaviconUrl("http://127.0.0.1/icon.png"), null);
   assert.equal(sanitizeFaviconUrl("https://localhost/icon.png"), null);
   assert.equal(sanitizeFaviconUrl("data:image/svg+xml,<svg></svg>"), null);
   assert.equal(sanitizeFaviconUrl("data:image/png;base64," + "A".repeat(70000)), null);
   assert.equal(sanitizeFaviconUrl("data:image/png;base64,iVBORw0KGgo="), "data:image/png;base64,iVBORw0KGgo=");
+
+  assert.equal(clampMediaSeconds(1e20), 31_536_000);
+  assert.equal(clampMediaSeconds(-10), null);
+  assert.equal(clampMediaSeconds(Number.NaN), null);
 });
 
 test("build artifacts include manifest, bundles, html pages, and valid RGBA PNG icons", () => {

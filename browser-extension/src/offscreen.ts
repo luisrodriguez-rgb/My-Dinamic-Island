@@ -1,3 +1,4 @@
+import { isPublicHttpsUrl } from "./gainLogic";
 import type { OffscreenRequest, OffscreenResponse } from "./protocol";
 
 interface TabAudioPipeline {
@@ -230,28 +231,65 @@ async function decodeImageBitmapOrSvg(blob: Blob): Promise<ImageBitmap | HTMLIma
   }
 }
 
-function isPublicHttpsUrl(rawUrl: string): boolean {
-  try {
-    const parsed = new URL(rawUrl);
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    if (
-      parsed.protocol !== "https:" ||
-      !host ||
-      host === "localhost" ||
-      host.endsWith(".local") ||
-      host.endsWith(".localhost") ||
-      host.startsWith("127.") ||
-      host.startsWith("10.") ||
-      host.startsWith("192.168.") ||
-      host.startsWith("169.254.") ||
-      host === "[::1]"
-    ) {
-      return false;
+async function readBoundedResponseBytes(
+  response: Response,
+  maxBytes: number,
+  controller: AbortController
+): Promise<Uint8Array<ArrayBuffer> | null> {
+  const lengthHeader = response.headers.get("content-length");
+  if (lengthHeader) {
+    const declared = Number.parseInt(lengthHeader, 10);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      controller.abort();
+      return null;
     }
-    return true;
-  } catch {
-    return false;
   }
+
+  if (!response.body) {
+    const buffer = await response.arrayBuffer();
+    if (buffer.byteLength === 0 || buffer.byteLength > maxBytes) {
+      return null;
+    }
+    return new Uint8Array(buffer);
+  }
+
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (!value || value.byteLength === 0) {
+        continue;
+      }
+      total += value.byteLength;
+      if (total > maxBytes) {
+        controller.abort();
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (total === 0) {
+    return null;
+  }
+
+  const combinedBuffer = new ArrayBuffer(total);
+  const combined = new Uint8Array(combinedBuffer);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return combined;
 }
 
 async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null> {
@@ -265,7 +303,7 @@ async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null>
   try {
     const response = await fetch(rawUrl, {
       method: "GET",
-      redirect: "follow",
+      redirect: "error",
       credentials: "omit",
       signal: controller.signal,
     });
@@ -273,19 +311,25 @@ async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null>
       return null;
     }
 
-    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    const contentType = response.headers.get("content-type")?.split(";")[0]?.trim().toLowerCase() ?? "";
     if (contentType && !contentType.startsWith("image/")) {
       return null;
     }
 
-    const buffer = await response.arrayBuffer();
-    if (buffer.byteLength === 0 || buffer.byteLength > MAX_FAVICON_FETCH_BYTES) {
+    const bytes = await readBoundedResponseBytes(response, MAX_FAVICON_FETCH_BYTES, controller);
+    if (!bytes) {
       return null;
     }
 
-    const blob = new Blob([buffer], { type: contentType || "image/png" });
+    const blob = new Blob([bytes], contentType ? { type: contentType } : undefined);
     const drawable = await decodeImageBitmapOrSvg(blob);
     try {
+      const srcWidth = drawable instanceof HTMLImageElement ? drawable.naturalWidth : drawable.width;
+      const srcHeight = drawable instanceof HTMLImageElement ? drawable.naturalHeight : drawable.height;
+      if (srcWidth <= 0 || srcHeight <= 0) {
+        return null;
+      }
+
       const canvas = document.createElement("canvas");
       canvas.width = FAVICON_RENDER_SIZE;
       canvas.height = FAVICON_RENDER_SIZE;
@@ -294,7 +338,22 @@ async function renderFaviconAsPngDataUrl(rawUrl: string): Promise<string | null>
         return null;
       }
       ctx.clearRect(0, 0, FAVICON_RENDER_SIZE, FAVICON_RENDER_SIZE);
-      ctx.drawImage(drawable, 0, 0, FAVICON_RENDER_SIZE, FAVICON_RENDER_SIZE);
+
+      // Center-crop non-square artwork (e.g. 16:9 YouTube thumbnails) into a crisp square.
+      const cropSide = Math.min(srcWidth, srcHeight);
+      const sx = Math.floor((srcWidth - cropSide) / 2);
+      const sy = Math.floor((srcHeight - cropSide) / 2);
+      ctx.drawImage(
+        drawable,
+        sx,
+        sy,
+        cropSide,
+        cropSide,
+        0,
+        0,
+        FAVICON_RENDER_SIZE,
+        FAVICON_RENDER_SIZE
+      );
       const dataUrl = canvas.toDataURL("image/png");
       return dataUrl.length <= MAX_FAVICON_DATA_URL_CHARS ? dataUrl : null;
     } finally {

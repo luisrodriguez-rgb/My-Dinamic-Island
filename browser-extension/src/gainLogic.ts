@@ -35,6 +35,8 @@ export interface TabSnapshotInput {
   };
 }
 
+export const MAX_MEDIA_SECONDS = 31_536_000; // 365 days
+
 const BACKOFF_SCHEDULE_MS = [1000, 2000, 4000, 8000, 15000] as const;
 const GAIN_EPSILON = 0.0005;
 const MAX_HTTPS_FAVICON_CHARS = 2048;
@@ -48,6 +50,185 @@ const ALLOWED_DATA_IMAGE_PREFIXES = [
   "data:image/x-icon;",
   "data:image/vnd.microsoft.icon;",
 ] as const;
+
+function isNumericOrHexToken(token: string): boolean {
+  if (token.length === 0) return false;
+  const lower = token.toLowerCase();
+  if (lower.startsWith("0x")) {
+    return /^0x[0-9a-f]+$/.test(lower);
+  }
+  return /^[0-9]+$/.test(lower);
+}
+
+function isDisallowedIPv4Uint32(ip: number): boolean {
+  const u = ip >>> 0;
+  // 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8
+  if ((u & 0xff000000) >>> 0 === 0x00000000) return true;
+  if ((u & 0xff000000) >>> 0 === 0x0a000000) return true;
+  if ((u & 0xffc00000) >>> 0 === 0x64400000) return true;
+  if ((u & 0xff000000) >>> 0 === 0x7f000000) return true;
+  // 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16
+  if ((u & 0xffff0000) >>> 0 === 0xa9fe0000) return true;
+  if ((u & 0xfff00000) >>> 0 === 0xac100000) return true;
+  if ((u & 0xffffff00) >>> 0 === 0xc0000000) return true;
+  if ((u & 0xffffff00) >>> 0 === 0xc0000200) return true;
+  if ((u & 0xffff0000) >>> 0 === 0xc0a80000) return true;
+  // 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24
+  if ((u & 0xfffe0000) >>> 0 === 0xc6120000) return true;
+  if ((u & 0xffffff00) >>> 0 === 0xc6336400) return true;
+  if ((u & 0xffffff00) >>> 0 === 0xcb007100) return true;
+  // 224.0.0.0/4+ (multicast, reserved, broadcast)
+  if (u >= 0xe0000000) return true;
+  return false;
+}
+
+function parseStrictDecimalIPv4(host: string): number | null {
+  const parts = host.split(".");
+  if (parts.length !== 4) return null;
+  let value = 0;
+  for (const part of parts) {
+    if (!/^(0|[1-9][0-9]{0,2})$/.test(part)) {
+      return null;
+    }
+    const octet = Number(part);
+    if (octet < 0 || octet > 255) {
+      return null;
+    }
+    value = ((value << 8) | octet) >>> 0;
+  }
+  return value >>> 0;
+}
+
+function parseIPv6Groups(rawHost: string): number[] | null {
+  if (!rawHost.includes(":")) return null;
+  const zoneIdx = rawHost.indexOf("%");
+  const clean = zoneIdx >= 0 ? rawHost.slice(0, zoneIdx) : rawHost;
+  const doubleColonParts = clean.split("::");
+  if (doubleColonParts.length > 2) return null;
+
+  const parseSegment = (segment: string): number[] | null => {
+    if (segment === "") return [];
+    const tokens = segment.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i += 1) {
+      const token = tokens[i];
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const ipv4 = parseStrictDecimalIPv4(token);
+        if (ipv4 === null) return null;
+        out.push((ipv4 >>> 16) & 0xffff, ipv4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(token)) return null;
+        out.push(Number.parseInt(token, 16));
+      }
+    }
+    return out;
+  };
+
+  const head = parseSegment(doubleColonParts[0]);
+  if (head === null) return null;
+
+  if (doubleColonParts.length === 1) {
+    return head.length === 8 ? head : null;
+  }
+
+  const tail = parseSegment(doubleColonParts[1]);
+  if (tail === null) return null;
+  const missing = 8 - (head.length + tail.length);
+  if (missing < 1) return null;
+  return [...head, ...new Array<number>(missing).fill(0), ...tail];
+}
+
+function isDisallowedIPv6(groups: number[]): boolean {
+  // :: and ::1
+  const firstSevenZero =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0 &&
+    groups[5] === 0 &&
+    groups[6] === 0;
+  if (firstSevenZero && (groups[7] === 0 || groups[7] === 1)) {
+    return true;
+  }
+  // ULA fc00::/7
+  if ((groups[0] & 0xfe00) === 0xfc00) {
+    return true;
+  }
+  // Link-local fe80::/10
+  if ((groups[0] & 0xffc0) === 0xfe80) {
+    return true;
+  }
+  // Multicast ff00::/8
+  if ((groups[0] & 0xff00) === 0xff00) {
+    return true;
+  }
+  // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+  const firstFiveZero =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0;
+  if (firstFiveZero && (groups[5] === 0xffff || groups[5] === 0x0000)) {
+    const embeddedIPv4 = (((groups[6] & 0xffff) << 16) | (groups[7] & 0xffff)) >>> 0;
+    return isDisallowedIPv4Uint32(embeddedIPv4);
+  }
+  return false;
+}
+
+/**
+ * Verifies a URL uses HTTPS with a public, non-local, non-private host or IP literal.
+ */
+export function isPublicHttpsUrl(rawUrl: string): boolean {
+  if (typeof rawUrl !== "string") return false;
+  const trimmed = rawUrl.trim();
+  if (trimmed.length === 0 || trimmed.length > MAX_HTTPS_FAVICON_CHARS) {
+    return false;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "https:" || parsed.username !== "" || parsed.password !== "") {
+    return false;
+  }
+  let host = parsed.hostname.toLowerCase().replace(/\.+$/, "");
+  if (host.length === 0) return false;
+
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".localhost")) {
+    return false;
+  }
+
+  const ipv6Groups = parseIPv6Groups(host);
+  if (ipv6Groups !== null) {
+    return !isDisallowedIPv6(ipv6Groups);
+  }
+  if (host.includes(":")) {
+    return false;
+  }
+
+  const ipv4 = parseStrictDecimalIPv4(host);
+  if (ipv4 !== null) {
+    return !isDisallowedIPv4Uint32(ipv4);
+  }
+
+  const labels = host.split(".");
+  if (labels.length <= 1) {
+    return false;
+  }
+  if (isNumericOrHexToken(labels[labels.length - 1]) || labels.every(isNumericOrHexToken)) {
+    return false;
+  }
+  return true;
+}
 
 /**
  * Sanitizes a tab favicon or artwork URL to prevent oversized WebSocket payloads and unsafe schemes/SSRF.
@@ -67,22 +248,11 @@ export function sanitizeFaviconUrl(raw?: string | null): string | null {
     }
     return ALLOWED_DATA_IMAGE_PREFIXES.some((prefix) => lower.startsWith(prefix)) ? trimmed : null;
   }
-  if (!lower.startsWith("https://") || trimmed.length > MAX_HTTPS_FAVICON_CHARS) {
+  if (!lower.startsWith("https://") || !isPublicHttpsUrl(trimmed)) {
     return null;
   }
   try {
-    const parsed = new URL(trimmed);
-    const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-    if (
-      parsed.protocol !== "https:" ||
-      host.length === 0 ||
-      host === "localhost" ||
-      host.endsWith(".local") ||
-      host.endsWith(".localhost")
-    ) {
-      return null;
-    }
-    return parsed.toString();
+    return new URL(trimmed).toString();
   } catch {
     return null;
   }
@@ -106,6 +276,16 @@ export function clampSeekDelta(value: number): number {
     return 0;
   }
   return Math.min(SEEK_MAX_ABS_SEC, Math.max(-SEEK_MAX_ABS_SEC, value));
+}
+
+/**
+ * Clamps media timestamps/durations to [0, 31_536_000], returning null for negative or non-finite inputs.
+ */
+export function clampMediaSeconds(value?: number | null): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.min(MAX_MEDIA_SECONDS, value);
 }
 
 /**
@@ -193,8 +373,8 @@ export function mergeWireTabs(
       errorMessage: state?.errorMessage ?? null,
       isPlaying: state?.isPlaying ?? (tab.audible === true ? true : null),
       hasMedia: state?.hasMedia ?? (tab.audible === true ? true : null),
-      currentTime: typeof state?.currentTime === "number" ? state.currentTime : null,
-      duration: typeof state?.duration === "number" ? state.duration : null,
+      currentTime: clampMediaSeconds(state?.currentTime),
+      duration: clampMediaSeconds(state?.duration),
       mediaTitle: state?.mediaTitle ?? null,
       mediaArtist: state?.mediaArtist ?? null,
       artworkUrl,
@@ -390,7 +570,7 @@ export function isGestureRequiredError(error: unknown): boolean {
 }
 
 /**
- * Checks whether a URL is eligible for MV3 tabCapture (excludes internal browser schemes).
+ * Checks whether a URL is eligible for MV3 tabCapture / script injection (excludes internal schemes).
  */
 export function isCapturableTabUrl(url?: string | null): boolean {
   if (!url) {
@@ -400,10 +580,16 @@ export function isCapturableTabUrl(url?: string | null): boolean {
   return !(
     lower.startsWith("chrome://") ||
     lower.startsWith("chrome-extension://") ||
+    lower.startsWith("chrome-untrusted://") ||
+    lower.startsWith("chrome-search://") ||
     lower.startsWith("edge://") ||
     lower.startsWith("brave://") ||
     lower.startsWith("arc://") ||
+    lower.startsWith("vivaldi://") ||
+    lower.startsWith("opera://") ||
     lower.startsWith("devtools://") ||
-    lower.startsWith("about:")
+    lower.startsWith("about:") ||
+    lower.startsWith("file://") ||
+    lower.startsWith("view-source:")
   );
 }
