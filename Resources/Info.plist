@@ -8,6 +8,8 @@
     <string>My-Sound</string>
     <key>CFBundleExecutable</key>
     <string>MySoundApp</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>com.mysound.app</string>
     <key>CFBundleInfoDictionaryVersion</key>
