@@ -100,6 +100,8 @@ public struct LiquidGlassSurface<S: InsettableShape>: View {
 /// Transparent cursor-tracking helper view that applies `NSCursor.pointingHand` cleanly even inside
 /// non-activating panels and resets to `.arrow` when removed.
 private final class PointingCursorNSView: NSView {
+    private static var activeHoverCount = 0
+
     var isCursorEnabled = true {
         didSet {
             if oldValue != isCursorEnabled {
@@ -111,6 +113,7 @@ private final class PointingCursorNSView: NSView {
 
     private var trackingArea: NSTrackingArea?
     private var isInside = false
+    private var countedHover = false
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         nil
@@ -147,20 +150,35 @@ private final class PointingCursorNSView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         isInside = true
+        if !countedHover {
+            countedHover = true
+            Self.activeHoverCount += 1
+        }
         updateCursorNow()
     }
 
     override func mouseExited(with event: NSEvent) {
         isInside = false
-        NSCursor.arrow.set()
+        releaseHoverAndResetCursorIfIdle()
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil && isInside {
+        if newWindow == nil {
             isInside = false
-            NSCursor.arrow.set()
+            releaseHoverAndResetCursorIfIdle()
         }
         super.viewWillMove(toWindow: newWindow)
+    }
+
+    private func releaseHoverAndResetCursorIfIdle() {
+        guard countedHover else { return }
+        countedHover = false
+        Self.activeHoverCount = max(0, Self.activeHoverCount - 1)
+        DispatchQueue.main.async {
+            if Self.activeHoverCount == 0 {
+                NSCursor.arrow.set()
+            }
+        }
     }
 
     private func updateCursorNow() {
@@ -168,7 +186,7 @@ private final class PointingCursorNSView: NSView {
         if isCursorEnabled {
             NSCursor.pointingHand.set()
         } else {
-            NSCursor.arrow.set()
+            releaseHoverAndResetCursorIfIdle()
         }
     }
 }
