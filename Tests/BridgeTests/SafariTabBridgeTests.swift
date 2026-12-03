@@ -296,6 +296,39 @@ struct SafariTabBridgeTests {
 
         composite.stop()
     }
+
+    @Test("CompositeBridgeService resets isStarted when start() throws so restart works")
+    func compositeBridgeResetsOnThrow() throws {
+        enum Boom: Error { case fail }
+        final class ThrowingBridge: BridgeServiceProtocol, @unchecked Sendable {
+            var shouldThrow = true
+            func start() throws {
+                if shouldThrow { throw Boom.fail }
+            }
+            func stop() {}
+            func setTabVolume(clientId: String, tabId: Int, gain: Float) {}
+            func setTabMuted(clientId: String, tabId: Int, muted: Bool) {}
+            func resetTab(clientId: String, tabId: Int) {}
+            func toggleTabPlayPause(clientId: String, tabId: Int) {}
+            func seekTab(clientId: String, tabId: Int, deltaSeconds: Double) {}
+            func focusTab(clientId: String, tabId: Int) {}
+            func requestSync() {}
+            func tabUpdates() -> AsyncStream<[BrowserTab]> { AsyncStream { $0.yield([]) } }
+            func connectionStateUpdates() -> AsyncStream<BridgeConnectionState> { AsyncStream { $0.yield(.stopped) } }
+        }
+
+        let ws = ThrowingBridge()
+        let safariMock = MockBridgeService(initialTabs: [], initialSafariStatus: .inactive)
+        let composite = CompositeBridgeService(websocketBridge: ws, safariBridge: safariMock)
+
+        #expect(throws: Boom.self) {
+            try composite.start()
+        }
+
+        ws.shouldThrow = false
+        try composite.start()
+        composite.stop()
+    }
 }
 
 private final class LockValue<T>: @unchecked Sendable {

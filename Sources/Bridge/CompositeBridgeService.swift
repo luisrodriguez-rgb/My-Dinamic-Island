@@ -36,7 +36,14 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
         isStarted = true
         lock.unlock()
 
-        try websocketBridge.start()
+        do {
+            try websocketBridge.start()
+        } catch {
+            lock.lock()
+            isStarted = false
+            lock.unlock()
+            throw error
+        }
         try? safariBridge.start()
 
         let wsStream = websocketBridge.tabUpdates()
@@ -128,6 +135,10 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
 
     private func updateWebSocketTabs(_ tabs: [BrowserTab]) {
         lock.lock()
+        guard isStarted else {
+            lock.unlock()
+            return
+        }
         websocketTabs = tabs
         let merged = Self.mergeAndSort(websocketTabs: websocketTabs, safariTabs: safariTabs)
         lock.unlock()
@@ -136,6 +147,10 @@ public final class CompositeBridgeService: BridgeServiceProtocol, @unchecked Sen
 
     private func updateSafariTabs(_ tabs: [BrowserTab]) {
         lock.lock()
+        guard isStarted else {
+            lock.unlock()
+            return
+        }
         safariTabs = tabs
         let merged = Self.mergeAndSort(websocketTabs: websocketTabs, safariTabs: safariTabs)
         lock.unlock()
