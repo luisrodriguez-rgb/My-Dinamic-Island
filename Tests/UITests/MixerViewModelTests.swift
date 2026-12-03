@@ -326,4 +326,29 @@ struct MixerViewModelTests {
         #expect(tabsStillLoaded)
         failingViewModel.stop()
     }
+
+    @Test("sanitizedFaviconURL rejects SSRF/local/http/oversized URLs and accepts safe HTTPS/data images")
+    func sanitizedFaviconURLValidation() {
+        #expect(MixerRowView.sanitizedFaviconURL("https://www.youtube.com/favicon.ico") != nil)
+        #expect(MixerRowView.sanitizedFaviconURL("data:image/png;base64,iVBORw0KGgo=") != nil)
+
+        // Disallowed schemes & private/local addresses (SSRF defense)
+        #expect(MixerRowView.sanitizedFaviconURL("http://www.youtube.com/favicon.ico") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://127.0.0.1/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://localhost/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://router.local/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://169.254.169.254/latest/meta-data") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://192.168.1.1/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://10.0.0.1/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://172.16.5.1/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://[::1]/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("https://2130706433/icon.png") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("file:///etc/passwd") == nil)
+
+        // Disallowed or oversized data URLs
+        #expect(MixerRowView.sanitizedFaviconURL("data:text/html,<script>alert(1)</script>") == nil)
+        #expect(MixerRowView.sanitizedFaviconURL("data:image/svg+xml,<svg></svg>") == nil)
+        let hugeData = "data:image/png;base64," + String(repeating: "A", count: 70_000)
+        #expect(MixerRowView.sanitizedFaviconURL(hugeData) == nil)
+    }
 }

@@ -22,6 +22,9 @@ public final class MixerViewModel {
     private static let audioCaptureSettingsURL = URL(
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AudioCapture"
     )
+    private static let screenCaptureFallbackURL = URL(
+        string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+    )
 
     public init(
         audioController: any AudioControllerProtocol,
@@ -206,10 +209,15 @@ public final class MixerViewModel {
         return icon
     }
 
-    /// Opens macOS System Settings directly to the Audio Capture privacy pane.
+    /// Opens macOS System Settings directly to the Audio Capture privacy pane,
+    /// falling back to Screen & System Audio Recording if unavailable.
     public func openSystemAudioPermissions() {
-        guard let url = Self.audioCaptureSettingsURL else { return }
-        NSWorkspace.shared.open(url)
+        if let url = Self.audioCaptureSettingsURL, NSWorkspace.shared.open(url) {
+            return
+        }
+        if let fallbackURL = Self.screenCaptureFallbackURL {
+            _ = NSWorkspace.shared.open(fallbackURL)
+        }
     }
 
     private func applyAppUpdate(_ updatedApps: [AudioApp]) {

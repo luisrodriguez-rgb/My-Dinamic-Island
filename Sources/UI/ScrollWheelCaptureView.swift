@@ -41,16 +41,22 @@ final class ScrollCaptureNSView: NSView {
             return
         }
 
-        let rawDelta = abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY)
-            ? event.scrollingDeltaX
-            : event.scrollingDeltaY
+        let rawDelta: CGFloat
+        if abs(event.scrollingDeltaX) > abs(event.scrollingDeltaY) {
+            // Horizontal swipe right increases volume.
+            rawDelta = -event.scrollingDeltaX
+        } else {
+            // Compensate macOS natural scrolling so upward trackpad/wheel motion increases volume consistently.
+            let naturalMultiplier: CGFloat = event.isDirectionInvertedFromDevice ? -1.0 : 1.0
+            rawDelta = event.scrollingDeltaY * naturalMultiplier
+        }
 
         guard abs(rawDelta) > 0.0001 else {
             super.scrollWheel(with: event)
             return
         }
 
-        let scale: Float = event.hasPreciseScrollingDeltas ? 0.004 : 0.04
+        let scale: Float = event.hasPreciseScrollingDeltas ? 0.0025 : 0.04
         onDelta?(Float(rawDelta) * scale)
     }
 }
