@@ -311,7 +311,7 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         isExpanded = false
         isPinned = false
         presentation.isHoveringNotch = false
-        suppressHoverExpandUntil = .now + .milliseconds(450)
+        suppressHoverExpandUntil = .now + .milliseconds(180)
         anchoredScreen = nil
 
         // Immediately confine tracking/hit-testing to the collapsed notch rect so cursor sweeps
@@ -627,6 +627,8 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
             }
         } else {
             if !isExpanded {
+                // Releasing pointer exit on collapsed notch unlocks immediate hover re-open.
+                suppressHoverExpandUntil = .now
                 withAnimation(.easeOut(duration: 0.16)) {
                     presentation.isHoveringNotch = false
                 }
@@ -662,6 +664,8 @@ final class NotchIslandController: NSObject, NSWindowDelegate {
         for info in windowList {
             guard let owner = info[kCGWindowOwnerName as String] as? String,
                   owner == "Dock",
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  layer >= 18,
                   let boundsDict = info[kCGWindowBounds as String] as? [String: Any],
                   let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else {
                 continue
