@@ -1,0 +1,7 @@
+.build/
+build/
+.swiftpm/
+*.xcodeproj/
+browser-extension/node_modules/
+browser-extension/dist/
+.DS_Store

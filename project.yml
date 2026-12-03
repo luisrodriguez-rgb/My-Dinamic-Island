@@ -1,0 +1,113 @@
+name: My-Sound
+options:
+  bundleIdPrefix: com.mysound
+  deploymentTarget:
+    macOS: "14.2"
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_STRICT_CONCURRENCY: complete
+    MACOSX_DEPLOYMENT_TARGET: "14.2"
+targets:
+  CAtomicAudio:
+    type: library.static
+    platform: macOS
+    sources:
+      - path: Sources/CAtomicAudio
+    settings:
+      base:
+        PUBLIC_HEADERS_FOLDER_PATH: include
+
+  MySoundCore:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/MySoundCore
+
+  AudioEngine:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/AudioEngine
+    dependencies:
+      - target: MySoundCore
+      - target: CAtomicAudio
+      - sdk: CoreAudio.framework
+      - sdk: AudioToolbox.framework
+      - sdk: AppKit.framework
+
+  Bridge:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/Bridge
+    dependencies:
+      - target: MySoundCore
+      - sdk: Network.framework
+
+  UI:
+    type: framework
+    platform: macOS
+    sources:
+      - path: Sources/UI
+    dependencies:
+      - target: MySoundCore
+      - sdk: SwiftUI.framework
+      - sdk: AppKit.framework
+
+  MySoundApp:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/MySoundApp
+    info:
+      path: Resources/Info.plist
+    dependencies:
+      - target: MySoundCore
+      - target: AudioEngine
+      - target: Bridge
+      - target: UI
+    settings:
+      base:
+        PRODUCT_NAME: My-Sound
+        PRODUCT_BUNDLE_IDENTIFIER: com.mysound.app
+        INFOPLIST_FILE: Resources/Info.plist
+        CODE_SIGN_IDENTITY: "-"
+
+  MySoundCoreTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/MySoundCoreTests
+    dependencies:
+      - target: MySoundCore
+
+  AudioEngineTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/AudioEngineTests
+    dependencies:
+      - target: AudioEngine
+      - target: MySoundCore
+      - target: CAtomicAudio
+
+  BridgeTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/BridgeTests
+    dependencies:
+      - target: Bridge
+      - target: MySoundCore
+
+  UITests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Tests/UITests
+    dependencies:
+      - target: UI
+      - target: MySoundCore
+      - target: AudioEngine
+      - target: Bridge
