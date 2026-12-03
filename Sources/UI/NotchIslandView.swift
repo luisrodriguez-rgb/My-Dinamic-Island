@@ -131,7 +131,7 @@ public struct NotchIslandView: View {
     private var expandedContent: some View {
         VStack(spacing: 0) {
             Color.clear
-                .frame(height: hasPhysicalNotch ? max(8, notchSize.height - 2) : 8)
+                .frame(height: hasPhysicalNotch ? max(10, notchSize.height) : 8)
 
             headerBar
                 .padding(.horizontal, 16)
@@ -584,8 +584,8 @@ public struct NotchIslandView: View {
     }
 
     private static func formatDuration(_ seconds: Double) -> String {
-        guard seconds.isFinite, seconds >= 0 else { return "0:00" }
-        let total = Int(seconds.rounded(.down))
+        guard let clamped = GainLimits.clampMediaSeconds(seconds) else { return "0:00" }
+        let total = Int(clamped.rounded(.down))
         let hours = total / 3600
         let mins = (total % 3600) / 60
         let secs = total % 60
