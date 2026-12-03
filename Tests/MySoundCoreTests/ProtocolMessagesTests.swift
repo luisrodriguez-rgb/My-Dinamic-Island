@@ -111,5 +111,47 @@ struct ProtocolMessagesTests {
         #expect(tab.displayDomain == "youtube.com")
         #expect(tab.currentTime == GainLimits.maxMediaSeconds)
         #expect(tab.duration == nil)
+        #expect(tab.supportsPlaybackControls == true)
+        #expect(tab.supportsSeekControls == false)
+
+        let youtubeTab = BrowserTab(
+            clientId: "c1",
+            browserName: "Chrome",
+            tabId: 6,
+            title: "Video",
+            url: "https://www.youtube.com/watch?v=2",
+            audible: true,
+            isPlaying: true,
+            hasMedia: true,
+            currentTime: 40,
+            duration: 300
+        )
+        #expect(youtubeTab.supportsPlaybackControls == true)
+        #expect(youtubeTab.supportsSeekControls == true)
+
+        let meetTab = BrowserTab(
+            clientId: "c1",
+            browserName: "Chrome",
+            tabId: 7,
+            title: "Google Meet",
+            url: "https://meet.google.com/abc-defg-hij",
+            audible: true,
+            hasMedia: false
+        )
+        #expect(meetTab.supportsPlaybackControls == false)
+        #expect(meetTab.supportsSeekControls == false)
+
+        let shortPing = BrowserTab(
+            clientId: "c1",
+            browserName: "Chrome",
+            tabId: 8,
+            title: "Pillon",
+            url: "https://app.example.com",
+            audible: true,
+            hasMedia: true,
+            duration: 2.0
+        )
+        #expect(shortPing.supportsPlaybackControls == true)
+        #expect(shortPing.supportsSeekControls == false)
     }
 }

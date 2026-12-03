@@ -139,6 +139,16 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         }
         return host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
     }
+
+    /// True when the tab hosts a controllable media player (excludes calls/short notification pings).
+    public var supportsPlaybackControls: Bool {
+        hasMedia == true
+    }
+
+    /// True when the tab hosts seekable media with finite duration >= 15 seconds.
+    public var supportsSeekControls: Bool {
+        hasMedia == true && (duration ?? 0) >= 15.0
+    }
 }
 
 public enum AudioPermissionStatus: Sendable, Equatable {
