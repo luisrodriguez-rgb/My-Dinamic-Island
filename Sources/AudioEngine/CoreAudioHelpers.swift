@@ -98,38 +98,43 @@ enum CoreAudioHelpers {
         as type: T.Type = T.self
     ) throws -> T {
         let expectedSize = MemoryLayout<T>.size
-        let reportedSize = try getPropertyDataSize(objectID, address: address)
-        guard Int(reportedSize) == expectedSize else {
-            throw CoreAudioError.unexpectedPropertySize(
-                selector: address.mSelector,
-                expected: expectedSize,
-                actual: Int(reportedSize)
-            )
-        }
-
-        var size = reportedSize
+        var size = UInt32(expectedSize)
         var mutableAddress = address
-        let rawBuffer = UnsafeMutableRawPointer.allocate(
+
+        return try withUnsafeTemporaryAllocation(
             byteCount: expectedSize,
             alignment: MemoryLayout<T>.alignment
-        )
-        defer { rawBuffer.deallocate() }
-
-        let status = AudioObjectGetPropertyData(
-            objectID,
-            &mutableAddress,
-            0,
-            nil,
-            &size,
-            rawBuffer
-        )
-        guard status == noErr else {
-            throw CoreAudioError.osStatus(
-                status,
-                operation: "AudioObjectGetPropertyData(\(fourCC(address.mSelector)))"
+        ) { rawBuffer in
+            guard let base = rawBuffer.baseAddress else {
+                throw CoreAudioError.unexpectedPropertySize(
+                    selector: address.mSelector,
+                    expected: expectedSize,
+                    actual: 0
+                )
+            }
+            let status = AudioObjectGetPropertyData(
+                objectID,
+                &mutableAddress,
+                0,
+                nil,
+                &size,
+                base
             )
+            guard status == noErr else {
+                throw CoreAudioError.osStatus(
+                    status,
+                    operation: "AudioObjectGetPropertyData(\(fourCC(address.mSelector)))"
+                )
+            }
+            guard Int(size) == expectedSize else {
+                throw CoreAudioError.unexpectedPropertySize(
+                    selector: address.mSelector,
+                    expected: expectedSize,
+                    actual: Int(size)
+                )
+            }
+            return base.load(as: T.self)
         }
-        return rawBuffer.load(as: T.self)
     }
 
     /// Reads a variable-length array CoreAudio property (e.g. `[AudioObjectID]`).

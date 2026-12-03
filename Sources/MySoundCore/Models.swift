@@ -85,6 +85,14 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
     public var mediaTitle: String?
     public var mediaArtist: String?
     public var artworkUrl: String?
+    /// Clean hostname without leading `www.` extracted from `url` for compact UI subtitles.
+    public let displayDomain: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, clientId, browserName, tabId, windowId, title, url, favIconUrl, audible
+        case gain, isMuted, captureState, errorMessage, isPlaying, hasMedia
+        case currentTime, duration, mediaTitle, mediaArtist, artworkUrl
+    }
 
     public init(
         clientId: String,
@@ -127,11 +135,37 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         self.mediaTitle = mediaTitle
         self.mediaArtist = mediaArtist
         self.artworkUrl = artworkUrl
+        self.displayDomain = Self.computeDisplayDomain(from: url)
     }
 
-    /// Clean hostname without leading `www.` extracted from `url` for compact UI subtitles.
-    public var displayDomain: String? {
-        guard let raw = url,
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let url = try c.decodeIfPresent(String.self, forKey: .url)
+        self.init(
+            clientId: try c.decode(String.self, forKey: .clientId),
+            browserName: try c.decode(String.self, forKey: .browserName),
+            tabId: try c.decode(Int.self, forKey: .tabId),
+            windowId: try c.decodeIfPresent(Int.self, forKey: .windowId),
+            title: try c.decode(String.self, forKey: .title),
+            url: url,
+            favIconUrl: try c.decodeIfPresent(String.self, forKey: .favIconUrl),
+            audible: try c.decode(Bool.self, forKey: .audible),
+            gain: try c.decode(Float.self, forKey: .gain),
+            isMuted: try c.decode(Bool.self, forKey: .isMuted),
+            captureState: try c.decode(TabCaptureState.self, forKey: .captureState),
+            errorMessage: try c.decodeIfPresent(String.self, forKey: .errorMessage),
+            isPlaying: try c.decodeIfPresent(Bool.self, forKey: .isPlaying),
+            hasMedia: try c.decodeIfPresent(Bool.self, forKey: .hasMedia),
+            currentTime: try c.decodeIfPresent(Double.self, forKey: .currentTime),
+            duration: try c.decodeIfPresent(Double.self, forKey: .duration),
+            mediaTitle: try c.decodeIfPresent(String.self, forKey: .mediaTitle),
+            mediaArtist: try c.decodeIfPresent(String.self, forKey: .mediaArtist),
+            artworkUrl: try c.decodeIfPresent(String.self, forKey: .artworkUrl)
+        )
+    }
+
+    private static func computeDisplayDomain(from rawUrl: String?) -> String? {
+        guard let raw = rawUrl,
               let components = URLComponents(string: raw),
               let host = components.host?.lowercased(),
               !host.isEmpty else {

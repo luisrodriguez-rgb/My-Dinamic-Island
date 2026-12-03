@@ -266,31 +266,32 @@ final class AppTapSession: TapSessionManaging, @unchecked Sendable {
     }
 
     private func evaluatePermissionTelemetryLocked() {
-        guard !isTornDown else { return }
+        guard !isTornDown, lastPermissionReport == nil else { return }
+
+        let isRunningOutput = controlLock.withLock { $0.isRunningOutput }
+        let isMuted = mysound_gain_state_get_muted(gainStatePtr)
+        let currentGain = mysound_gain_state_get_gain(gainStatePtr)
+        guard isRunningOutput, !isMuted, currentGain > 0.01 else {
+            return
+        }
 
         var callbacks: UInt64 = 0
         var nonZeroBuffers: UInt64 = 0
         mysound_gain_state_read_telemetry(gainStatePtr, &callbacks, &nonZeroBuffers)
 
         if nonZeroBuffers > 0 {
-            if lastPermissionReport != .granted {
-                lastPermissionReport = .granted
-                onPermissionStateChange(.granted)
-            }
+            lastPermissionReport = .granted
+            onPermissionStateChange(.granted)
             permissionTimer?.cancel()
             permissionTimer = nil
             return
         }
 
-        let currentGain = mysound_gain_state_get_gain(gainStatePtr)
-        let isMuted = mysound_gain_state_get_muted(gainStatePtr)
-        let isRunningOutput = controlLock.withLock { $0.isRunningOutput }
-
-        if callbacks >= 40, isRunningOutput, currentGain > 0.01, !isMuted {
-            if lastPermissionReport != .possiblyDenied {
-                lastPermissionReport = .possiblyDenied
-                onPermissionStateChange(.possiblyDenied(appName: appName))
-            }
+        if callbacks >= 40 {
+            lastPermissionReport = .possiblyDenied
+            onPermissionStateChange(.possiblyDenied(appName: appName))
+            permissionTimer?.cancel()
+            permissionTimer = nil
         }
     }
 

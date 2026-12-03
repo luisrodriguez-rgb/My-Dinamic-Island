@@ -33,7 +33,15 @@ public struct DiscoveredAudioProcess: Identifiable, Hashable, Sendable {
 /// groups helper processes under their owning parent application, and notifies on state changes.
 final class ProcessMonitor: @unchecked Sendable {
     private static let maxParentWalkDepth = 16
-    private static let reconciliationIntervalSeconds: TimeInterval = 2.0
+    private static let reconciliationIntervalSeconds: TimeInterval = 10.0
+    private static let halDebounceDelay: DispatchTimeInterval = .milliseconds(50)
+    private typealias ResponsibilityFn = @convention(c) (pid_t) -> pid_t
+    private static let responsibilityFn: ResponsibilityFn? = {
+        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else {
+            return nil
+        }
+        return unsafeBitCast(sym, to: ResponsibilityFn.self)
+    }()
     private static let launcherBundleIDs: Set<String> = [
         "com.apple.Terminal",
         "com.googlecode.iterm2",
@@ -53,6 +61,8 @@ final class ProcessMonitor: @unchecked Sendable {
     private var isRunning = false
     private var processListListener: AudioObjectPropertyListenerBlock?
     private var perProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
+    private var resolvedCache: [AudioObjectID: (pid: pid_t, resolved: ResolvedApplication)] = [:]
+    private var pendingRefreshWorkItem: DispatchWorkItem?
     private var reconcileTimer: DispatchSourceTimer?
     private var lastSnapshot: [DiscoveredAudioProcess]?
 
@@ -70,7 +80,7 @@ final class ProcessMonitor: @unchecked Sendable {
             guard !isRunning else { return }
 
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.refreshLocked(forceEmit: false)
+                self?.scheduleDebouncedRefreshLocked()
             }
             var address = CoreAudioHelpers.propertyAddress(
                 selector: kAudioHardwarePropertyProcessObjectList
@@ -128,6 +138,9 @@ final class ProcessMonitor: @unchecked Sendable {
                 removeRunningOutputListener(for: objectID, listener: listener)
             }
             perProcessListeners.removeAll()
+            pendingRefreshWorkItem?.cancel()
+            pendingRefreshWorkItem = nil
+            resolvedCache.removeAll()
             lastSnapshot = nil
             isRunning = false
         }
@@ -136,11 +149,25 @@ final class ProcessMonitor: @unchecked Sendable {
     func refreshNow() {
         queue.async { [weak self] in
             guard let self, self.isRunning else { return }
+            self.pendingRefreshWorkItem?.cancel()
+            self.pendingRefreshWorkItem = nil
             self.refreshLocked(forceEmit: true)
         }
     }
 
     // MARK: - Queue-Confined Discovery
+
+    private func scheduleDebouncedRefreshLocked() {
+        guard isRunning else { return }
+        pendingRefreshWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.isRunning else { return }
+            self.pendingRefreshWorkItem = nil
+            self.refreshLocked(forceEmit: false)
+        }
+        pendingRefreshWorkItem = item
+        queue.asyncAfter(deadline: .now() + Self.halDebounceDelay, execute: item)
+    }
 
     private func refreshLocked(forceEmit: Bool) {
         guard isRunning else { return }
@@ -148,8 +175,7 @@ final class ProcessMonitor: @unchecked Sendable {
 
         struct ProcessEntry {
             let objectID: AudioObjectID
-            let pid: pid_t
-            let bundleID: String?
+            let resolved: ResolvedApplication
             let isRunningOutput: Bool
         }
 
@@ -167,12 +193,19 @@ final class ProcessMonitor: @unchecked Sendable {
 
             activeObjectIDs.insert(objectID)
 
-            let caBundleID = nonEmpty(
-                try? CoreAudioHelpers.getPropertyString(
-                    objectID,
-                    address: CoreAudioHelpers.propertyAddress(selector: kAudioProcessPropertyBundleID)
+            let resolved: ResolvedApplication
+            if let cached = resolvedCache[objectID], cached.pid == pid {
+                resolved = cached.resolved
+            } else {
+                let caBundleID = nonEmpty(
+                    try? CoreAudioHelpers.getPropertyString(
+                        objectID,
+                        address: CoreAudioHelpers.propertyAddress(selector: kAudioProcessPropertyBundleID)
+                    )
                 )
-            )
+                resolved = resolveCanonicalApplication(forPID: pid, coreAudioBundleID: caBundleID)
+                resolvedCache[objectID] = (pid: pid, resolved: resolved)
+            }
 
             let runningOutputRaw = (try? CoreAudioHelpers.getPropertyData(
                 objectID,
@@ -183,13 +216,13 @@ final class ProcessMonitor: @unchecked Sendable {
             entries.append(
                 ProcessEntry(
                     objectID: objectID,
-                    pid: pid,
-                    bundleID: caBundleID,
+                    resolved: resolved,
                     isRunningOutput: runningOutputRaw != 0
                 )
             )
         }
 
+        resolvedCache = resolvedCache.filter { activeObjectIDs.contains($0.key) }
         reconcilePerProcessListenersLocked(activeObjectIDs: activeObjectIDs)
 
         struct GroupAccumulator {
@@ -204,10 +237,7 @@ final class ProcessMonitor: @unchecked Sendable {
         var grouped: [String: GroupAccumulator] = [:]
 
         for entry in entries {
-            let resolved = resolveCanonicalApplication(
-                forPID: entry.pid,
-                coreAudioBundleID: entry.bundleID
-            )
+            let resolved = entry.resolved
 
             if var existing = grouped[resolved.id] {
                 existing.objectIDs.insert(entry.objectID)
@@ -266,7 +296,7 @@ final class ProcessMonitor: @unchecked Sendable {
             guard CoreAudioHelpers.hasProperty(objectID, address: address) else { continue }
 
             let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-                self?.refreshLocked(forceEmit: false)
+                self?.scheduleDebouncedRefreshLocked()
             }
             var mutableAddress = address
             let status = AudioObjectAddPropertyListenerBlock(
@@ -403,11 +433,9 @@ final class ProcessMonitor: @unchecked Sendable {
     }
 
     internal static func responsiblePID(for pid: pid_t) -> pid_t? {
-        typealias ResponsibilityFn = @convention(c) (pid_t) -> pid_t
-        guard let sym = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "responsibility_get_pid_responsible_for_pid") else {
+        guard let fn = responsibilityFn else {
             return nil
         }
-        let fn = unsafeBitCast(sym, to: ResponsibilityFn.self)
         let owner = fn(pid)
         return owner > 0 ? owner : nil
     }

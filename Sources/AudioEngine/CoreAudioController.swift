@@ -20,9 +20,11 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
 
     private static let logger = Logger(subsystem: "com.mysound.app", category: "AudioEngine")
     private static let teardownDebounceSeconds: TimeInterval = 1.5
+    private static let emitDebounceDelay: DispatchTimeInterval = .milliseconds(50)
 
     private let stateQueue = DispatchQueue(label: "com.mysound.audio.controller", qos: .userInitiated)
     private let stateQueueKey = DispatchSpecificKey<UInt8>()
+    private let onSafariAudioRunningChanged: (@Sendable (Bool) -> Void)?
 
     private let appBroadcaster = StateBroadcaster<[AudioApp]>(initialValue: [])
     private let permissionBroadcaster = StateBroadcaster<AudioPermissionStatus>(initialValue: .unknown)
@@ -38,11 +40,14 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
     private var desiredStates: [String: DesiredState] = [:]
     private var activeSessions: [String: any TapSessionManaging] = [:]
     private var pendingTeardowns: [String: DispatchWorkItem] = [:]
+    private var pendingEmitWorkItem: DispatchWorkItem?
     private var tapErrors: [String: String] = [:]
     private var permissionWarningApps: [String: String] = [:]
     private var lastPermissionStatus: AudioPermissionStatus = .unknown
+    private var lastSafariRunningOutput = false
 
-    public init() {
+    public init(onSafariAudioRunningChanged: (@Sendable (Bool) -> Void)? = nil) {
+        self.onSafariAudioRunningChanged = onSafariAudioRunningChanged
         stateQueue.setSpecific(key: stateQueueKey, value: 1)
     }
 
@@ -87,6 +92,8 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             for session in activeSessions.values {
                 session.teardownSync()
             }
+            pendingEmitWorkItem?.cancel()
+            pendingEmitWorkItem = nil
             activeSessions.removeAll()
             tapErrors.removeAll()
             permissionWarningApps.removeAll()
@@ -117,6 +124,15 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
             var desired = self.desiredStates[appID] ?? DesiredState()
             desired.gain = clamped
             self.desiredStates[appID] = desired
+
+            if desired.requiresTap,
+               let existing = self.activeSessions[appID],
+               self.pendingTeardowns[appID] == nil {
+                // Fast path during slider drag: update atomic float directly without rescanning processes.
+                existing.setGain(clamped)
+                self.scheduleDebouncedEmitLocked()
+                return
+            }
 
             if let process = self.discoveredProcesses.first(where: { $0.id == appID }) {
                 self.reconcileSessionLocked(for: process)
@@ -302,6 +318,10 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         let staleErrorIDs = tapErrors.keys.filter { !activeIDs.contains($0) }
         for staleID in staleErrorIDs {
             tapErrors.removeValue(forKey: staleID)
+        }
+
+        desiredStates = desiredStates.filter { key, state in
+            activeIDs.contains(key) || state.requiresTap
         }
 
         reconcileAllSessionsLocked()
@@ -493,7 +513,20 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
         permissionBroadcaster.send(status)
     }
 
+    private func scheduleDebouncedEmitLocked() {
+        pendingEmitWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.pendingEmitWorkItem = nil
+            self.emitAppsLocked(force: false)
+        }
+        pendingEmitWorkItem = item
+        stateQueue.asyncAfter(deadline: .now() + Self.emitDebounceDelay, execute: item)
+    }
+
     private func emitAppsLocked(force: Bool) {
+        pendingEmitWorkItem?.cancel()
+        pendingEmitWorkItem = nil
         let apps: [AudioApp] = discoveredProcesses.compactMap { process in
             let desired = desiredStates[process.id] ?? DesiredState()
             let hasActiveSession = activeSessions[process.id] != nil
@@ -514,6 +547,14 @@ public final class CoreAudioController: AudioControllerProtocol, @unchecked Send
                 permissionWarning: permissionWarningApps[process.id] != nil,
                 tapError: tapErrors[process.id]
             )
+        }
+
+        let safariRunning = apps.contains {
+            $0.bundleIdentifier == "com.apple.Safari" && $0.isRunningOutput
+        }
+        if safariRunning != lastSafariRunningOutput {
+            lastSafariRunningOutput = safariRunning
+            onSafariAudioRunningChanged?(safariRunning)
         }
 
         if force || apps != appBroadcaster.currentValue {
