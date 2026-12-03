@@ -162,3 +162,10 @@ public enum BridgeConnectionState: Sendable, Equatable {
     case listening(port: UInt16, connectedClients: Int)
     case failed(String)
 }
+
+public enum SafariBridgeStatus: Sendable, Equatable {
+    case inactive
+    case connected(tabCount: Int)
+    case needsJavaScriptPermission
+    case needsAutomationPermission
+}

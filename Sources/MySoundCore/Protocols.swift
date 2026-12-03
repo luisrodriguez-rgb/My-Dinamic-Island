@@ -23,4 +23,13 @@ public protocol BridgeServiceProtocol: AnyObject, Sendable {
     func requestSync()
     func tabUpdates() -> AsyncStream<[BrowserTab]>
     func connectionStateUpdates() -> AsyncStream<BridgeConnectionState>
+    func safariStatusUpdates() -> AsyncStream<SafariBridgeStatus>
+}
+
+public extension BridgeServiceProtocol {
+    func safariStatusUpdates() -> AsyncStream<SafariBridgeStatus> {
+        AsyncStream { continuation in
+            continuation.yield(.inactive)
+        }
+    }
 }
