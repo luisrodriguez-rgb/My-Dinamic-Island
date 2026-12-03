@@ -85,13 +85,16 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
     public var mediaTitle: String?
     public var mediaArtist: String?
     public var artworkUrl: String?
+    public var supportsBoost: Bool
+    /// Clean title with leading tab notification counters (e.g. `(8) `) stripped for compact UI labels.
+    public let cleanTitle: String
     /// Clean hostname without leading `www.` extracted from `url` for compact UI subtitles.
     public let displayDomain: String?
 
     enum CodingKeys: String, CodingKey {
         case id, clientId, browserName, tabId, windowId, title, url, favIconUrl, audible
         case gain, isMuted, captureState, errorMessage, isPlaying, hasMedia
-        case currentTime, duration, mediaTitle, mediaArtist, artworkUrl
+        case currentTime, duration, mediaTitle, mediaArtist, artworkUrl, supportsBoost
     }
 
     public init(
@@ -113,7 +116,8 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         duration: Double? = nil,
         mediaTitle: String? = nil,
         mediaArtist: String? = nil,
-        artworkUrl: String? = nil
+        artworkUrl: String? = nil,
+        supportsBoost: Bool = true
     ) {
         self.id = "\(clientId):\(tabId)"
         self.clientId = clientId
@@ -135,6 +139,8 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
         self.mediaTitle = mediaTitle
         self.mediaArtist = mediaArtist
         self.artworkUrl = artworkUrl
+        self.supportsBoost = supportsBoost
+        self.cleanTitle = Self.stripNotificationPrefix(from: title)
         self.displayDomain = Self.computeDisplayDomain(from: url)
     }
 
@@ -160,8 +166,24 @@ public struct BrowserTab: Identifiable, Hashable, Sendable, Codable {
             duration: try c.decodeIfPresent(Double.self, forKey: .duration),
             mediaTitle: try c.decodeIfPresent(String.self, forKey: .mediaTitle),
             mediaArtist: try c.decodeIfPresent(String.self, forKey: .mediaArtist),
-            artworkUrl: try c.decodeIfPresent(String.self, forKey: .artworkUrl)
+            artworkUrl: try c.decodeIfPresent(String.self, forKey: .artworkUrl),
+            supportsBoost: try c.decodeIfPresent(Bool.self, forKey: .supportsBoost) ?? true
         )
+    }
+
+    public static func stripNotificationPrefix(from rawTitle: String) -> String {
+        let trimmed = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("("),
+              let closeIdx = trimmed.firstIndex(of: ")") else {
+            return rawTitle
+        }
+        let digits = trimmed[trimmed.index(after: trimmed.startIndex)..<closeIdx]
+        guard !digits.isEmpty, digits.allSatisfy(\.isASCII), digits.allSatisfy(\.isNumber) else {
+            return rawTitle
+        }
+        let remainder = trimmed[trimmed.index(after: closeIdx)...]
+            .trimmingCharacters(in: .whitespaces)
+        return remainder.isEmpty ? rawTitle : remainder
     }
 
     private static func computeDisplayDomain(from rawUrl: String?) -> String? {

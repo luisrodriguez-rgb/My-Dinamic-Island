@@ -64,6 +64,7 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
         let mediaTitle: String?
         let mediaArtist: String?
         let artworkUrl: String?
+        let supportsBoost: Bool?
     }
 
     private struct JXAResponse: Codable {
@@ -499,7 +500,8 @@ public final class SafariTabBridge: BridgeServiceProtocol, @unchecked Sendable {
             duration: wire.duration,
             mediaTitle: wire.mediaTitle,
             mediaArtist: wire.mediaArtist,
-            artworkUrl: wire.artworkUrl
+            artworkUrl: wire.artworkUrl,
+            supportsBoost: wire.supportsBoost ?? true
         )
     }
 
@@ -806,12 +808,13 @@ function classifyError(err) {
 
 var PAGE_COMMAND_FN = function(cmd) {
   try {
+    var STATE_SYM = Symbol.for("com.mysound.state.v1");
     if (cmd.action === "checkId") {
-      var stCheck = window.__mySoundState;
+      var stCheck = window[STATE_SYM];
       return (stCheck && stCheck.tabId === cmd.tabId) ? "MATCH" : "NO";
     }
 
-    var st = window.__mySoundState;
+    var st = window[STATE_SYM];
     if (!st) {
       st = {
         tabId: Math.floor(100000000 + Math.random() * 899999999),
@@ -830,7 +833,12 @@ var PAGE_COMMAND_FN = function(cmd) {
         sources: [],
         hooked: false
       };
-      window.__mySoundState = st;
+      Object.defineProperty(window, STATE_SYM, {
+        value: st,
+        writable: true,
+        configurable: true,
+        enumerable: false
+      });
     }
 
     function pruneDetachedSources() {
@@ -1179,6 +1187,31 @@ var PAGE_COMMAND_FN = function(cmd) {
 
       var cState = "idle";
       var errMsg = null;
+      var supportsBoost = true;
+      var sawSourceElement = false;
+      var anyBoostEligible = false;
+      pruneDetachedSources();
+      for (var bi = 0; bi < elements.length; bi++) {
+        var bel = elements[bi];
+        if (st.sources.indexOf(bel) !== -1) {
+          sawSourceElement = true;
+          anyBoostEligible = true;
+          break;
+        }
+        var hasUrl = Boolean(String(bel.currentSrc || "").trim() || String(bel.src || "").trim() || bel.querySelector("source"));
+        if (hasUrl) {
+          sawSourceElement = true;
+          if (isCorsSafeForWebAudio(bel)) {
+            anyBoostEligible = true;
+            break;
+          }
+        }
+      }
+      if (sawSourceElement && !anyBoostEligible) {
+        supportsBoost = false;
+        st.boostCorsBlocked = true;
+      }
+
       if (st.boostActive) {
         cState = "active";
       } else if (st.gain > 1.005 && st.boostPendingResume) {
@@ -1192,7 +1225,7 @@ var PAGE_COMMAND_FN = function(cmd) {
       return JSON.stringify({
         tabId: st.tabId,
         audible: hasAnyActiveAudio || (primary ? (!primary.paused && !primary.ended && !st.muted) : false),
-        gain: st.gain,
+        gain: supportsBoost ? st.gain : Math.min(1.0, st.gain),
         muted: st.muted,
         captureState: cState,
         errorMessage: errMsg,
@@ -1203,7 +1236,8 @@ var PAGE_COMMAND_FN = function(cmd) {
         mediaTitle: rawTitle || null,
         mediaArtist: rawArtist || null,
         artworkUrl: artworkUrl,
-        favIconUrl: favIconUrl
+        favIconUrl: favIconUrl,
+        supportsBoost: supportsBoost
       });
     }
 
@@ -1264,13 +1298,14 @@ var PAGE_COMMAND_FN = function(cmd) {
 };
 
 var PAGE_BOOTSTRAP_SRC = "(" + PAGE_COMMAND_FN.toString() + ")";
+var BRIDGE_SYMBOL_EXPR = 'Symbol.for("com.mysound.bridge.v1")';
 
 function invokePageCommand(Safari, tab, cmdObj) {
   var cmdLiteral = JSON.stringify(cmdObj);
-  var fastCode = "window.__mySoundV1 ? window.__mySoundV1(" + cmdLiteral + ") : '__MYSOUND_UNINSTALLED__';";
+  var fastCode = "(function(k){return window[k]?window[k](" + cmdLiteral + "):'__MYSOUND_UNINSTALLED__';})(" + BRIDGE_SYMBOL_EXPR + ");";
   var res = evalTabJS(Safari, tab, fastCode);
   if (res === "__MYSOUND_UNINSTALLED__") {
-    var installCode = "window.__mySoundV1 = " + PAGE_BOOTSTRAP_SRC + "; window.__mySoundV1(" + cmdLiteral + ");";
+    var installCode = "(function(k,fn){Object.defineProperty(window,k,{value:fn,writable:true,configurable:true,enumerable:false});return window[k](" + cmdLiteral + ");})(" + BRIDGE_SYMBOL_EXPR + "," + PAGE_BOOTSTRAP_SRC + ");";
     res = evalTabJS(Safari, tab, installCode);
   }
   return res;
@@ -1306,7 +1341,8 @@ function makeWireTab(winId, tabIndex, tabUrl, tab, raw) {
     duration: typeof parsed.duration === "number" ? parsed.duration : null,
     mediaTitle: parsed.mediaTitle || null,
     mediaArtist: parsed.mediaArtist || null,
-    artworkUrl: parsed.artworkUrl || null
+    artworkUrl: parsed.artworkUrl || null,
+    supportsBoost: typeof parsed.supportsBoost === "boolean" ? parsed.supportsBoost : true
   };
 }
 
