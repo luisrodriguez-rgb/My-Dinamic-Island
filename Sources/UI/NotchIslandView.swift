@@ -1,68 +1,169 @@
 import AppKit
 import MySoundCore
+import Observation
 import SwiftUI
 
-/// Dynamic Island SwiftUI view anchored at the MacBook notch.
-///
-/// Renders either a compact notch-hugged status pill (showing active icon + animated equalizer
-/// when audio is playing) or the full expanded media + per-app/per-tab volume mixer.
+/// Observable presentation state mutated by `NotchIslandController` to drive smooth
+/// spring morphs inside a single persistent `NSHostingView<NotchIslandView>`.
+@MainActor
+@Observable
+public final class IslandPresentationState {
+    public var isExpanded: Bool = false
+    public var isHoveringNotch: Bool = false
+    public var notchSize: CGSize = CGSize(width: 180, height: 32)
+    public var hasPhysicalNotch: Bool = true
+    public var expandedHeight: CGFloat = 320
+
+    public init() {}
+}
+
+/// Liquid Glass Dynamic Island SwiftUI view anchored seamlessly at the MacBook notch.
 public struct NotchIslandView: View {
     private let viewModel: MixerViewModel
-    private let isExpanded: Bool
-    private let notchSize: CGSize
-    private let hasPhysicalNotch: Bool
+    private let presentation: IslandPresentationState
     private let onExpand: () -> Void
     private let onCollapse: () -> Void
 
-    public static let expandedWidth: CGFloat = 420
-    public static let collapsedWingWidth: CGFloat = 34
+    public static let expandedWidth: CGFloat = 432
+    public static let collapsedWingWidth: CGFloat = 28
+    public static let canvasHorizontalPadding: CGFloat = 20
+    public static let canvasBottomPadding: CGFloat = 28
 
     public init(
         viewModel: MixerViewModel,
-        isExpanded: Bool,
-        notchSize: CGSize,
-        hasPhysicalNotch: Bool,
+        presentation: IslandPresentationState,
         onExpand: @escaping () -> Void,
         onCollapse: @escaping () -> Void
     ) {
         self.viewModel = viewModel
-        self.isExpanded = isExpanded
-        self.notchSize = notchSize
-        self.hasPhysicalNotch = hasPhysicalNotch
+        self.presentation = presentation
         self.onExpand = onExpand
         self.onCollapse = onCollapse
     }
 
-    public var body: some View {
-        Group {
-            if isExpanded {
-                expandedContent
-                    .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .top)))
-            } else {
-                collapsedContent
-                    .transition(.opacity)
-            }
-        }
-        .background {
-            islandShape
-                .fill(Color.black)
-                .overlay {
-                    islandShape
-                        .strokeBorder(
-                            Color.white.opacity(isExpanded ? 0.14 : (hasPhysicalNotch ? 0.0 : 0.12)),
-                            lineWidth: 0.8
-                        )
-                }
-        }
-        .clipShape(islandShape)
-        .environment(\.colorScheme, .dark)
-        .animation(.spring(response: 0.32, dampingFraction: 0.84), value: isExpanded)
-        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: viewModel.hasActiveAudio)
+    public static func collapsedWidth(notchSize: CGSize, hasActiveAudio: Bool) -> CGFloat {
+        hasActiveAudio ? notchSize.width + (collapsedWingWidth * 2) : notchSize.width
     }
 
-    private var islandShape: UnevenRoundedRectangle {
-        let topRadius: CGFloat = hasPhysicalNotch ? 0 : (isExpanded ? 16 : 12)
-        let bottomRadius: CGFloat = isExpanded ? 22 : 12
+    public static func idealExpandedHeight(for viewModel: MixerViewModel, notchHeight: CGFloat, hasPhysicalNotch: Bool) -> CGFloat {
+        let topClearance: CGFloat = hasPhysicalNotch ? max(10, notchHeight) : 10
+        let headerHeight: CGFloat = 40
+        let permissionBannerHeight: CGFloat = {
+            if case .possiblyDenied = viewModel.permissionStatus { return 54 }
+            return 0
+        }()
+        let errorBannerHeight: CGFloat = viewModel.startupError == nil ? 0 : 44
+        let mediaStripHeight: CGFloat = viewModel.primaryMediaTab == nil ? 0 : 88
+
+        let scrollHeight = idealScrollHeight(for: viewModel)
+        let footerHeight: CGFloat = 42
+        let dividers: CGFloat = 4 + (mediaStripHeight > 0 ? 1 : 0) + (permissionBannerHeight > 0 ? 1 : 0) + (errorBannerHeight > 0 ? 1 : 0)
+
+        let rawTotal = topClearance + headerHeight + permissionBannerHeight + errorBannerHeight + mediaStripHeight + scrollHeight + footerHeight + dividers
+        return min(540, max(250, rawTotal))
+    }
+
+    public static func idealScrollHeight(for viewModel: MixerViewModel) -> CGFloat {
+        let appsBlock: CGFloat = 18 + (viewModel.apps.isEmpty ? 54 : CGFloat(viewModel.apps.count) * 48)
+        let tabsRowsHeight: CGFloat = viewModel.tabs.reduce(0) { partial, tab in
+            partial + (tab.supportsPlaybackControls ? 86 : 48)
+        }
+        let tabsBlock: CGFloat = 18 + (viewModel.tabs.isEmpty ? 54 : tabsRowsHeight)
+        let total = appsBlock + tabsBlock + 30
+        return min(290, max(124, total))
+    }
+
+    public var body: some View {
+        let isExpanded = presentation.isExpanded
+        let notchSize = presentation.notchSize
+        let hasPhysicalNotch = presentation.hasPhysicalNotch
+        let showWings = viewModel.hasActiveAudio && !isExpanded
+
+        let targetWidth: CGFloat = isExpanded
+            ? Self.expandedWidth
+            : Self.collapsedWidth(notchSize: notchSize, hasActiveAudio: showWings)
+        let targetHeight: CGFloat = isExpanded
+            ? presentation.expandedHeight
+            : notchSize.height
+
+        let islandShape = currentShape(isExpanded: isExpanded, hasPhysicalNotch: hasPhysicalNotch)
+        let showGlassSurface = isExpanded || !hasPhysicalNotch || showWings
+
+        ZStack(alignment: .top) {
+            Color.clear
+
+            ZStack(alignment: .top) {
+                if isExpanded {
+                    expandedContent(notchSize: notchSize, hasPhysicalNotch: hasPhysicalNotch)
+                        .transition(
+                            .asymmetric(
+                                insertion: .opacity.combined(with: .scale(scale: 0.94, anchor: .top)),
+                                removal: .opacity.combined(with: .scale(scale: 0.96, anchor: .top))
+                            )
+                        )
+                } else {
+                    collapsedContent(
+                        notchSize: notchSize,
+                        hasPhysicalNotch: hasPhysicalNotch,
+                        showWings: showWings
+                    )
+                    .transition(.opacity)
+                }
+            }
+            .frame(width: targetWidth, height: targetHeight, alignment: .top)
+            .background {
+                if showGlassSurface {
+                    ZStack {
+                        LiquidGlassSurface(
+                            shape: islandShape,
+                            material: .hudWindow,
+                            tintOpacity: isExpanded ? 0.42 : 0.48,
+                            borderOpacity: isExpanded ? 1.0 : 0.72
+                        )
+
+                        if showWings && hasPhysicalNotch {
+                            // Keep hardware camera region optically black under the wings seam.
+                            Rectangle()
+                                .fill(Color.black.opacity(0.92))
+                                .frame(width: notchSize.width, height: notchSize.height)
+                        }
+                    }
+                } else {
+                    islandShape
+                        .fill(Color.black)
+                        .overlay(alignment: .bottom) {
+                            if presentation.isHoveringNotch {
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [.clear, Color.cyan.opacity(0.75), Color.white.opacity(0.85), Color.cyan.opacity(0.75), .clear],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: max(48, notchSize.width * 0.56), height: 2)
+                                    .padding(.bottom, 2)
+                                    .transition(.opacity.combined(with: .scale(scale: 0.7)))
+                            }
+                        }
+                }
+            }
+            .clipShape(islandShape)
+            .shadow(
+                color: Color.black.opacity(isExpanded ? 0.44 : (showWings ? 0.24 : 0.0)),
+                radius: isExpanded ? 18 : (showWings ? 8 : 0),
+                y: isExpanded ? 8 : 3
+            )
+            .animation(.spring(response: 0.36, dampingFraction: 0.82), value: showWings)
+            .animation(.easeOut(duration: 0.18), value: presentation.isHoveringNotch)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func currentShape(isExpanded: Bool, hasPhysicalNotch: Bool) -> UnevenRoundedRectangle {
+        let topRadius: CGFloat = hasPhysicalNotch ? 0 : (isExpanded ? 18 : 13)
+        let bottomRadius: CGFloat = isExpanded ? 24 : 13
         return UnevenRoundedRectangle(
             topLeadingRadius: topRadius,
             bottomLeadingRadius: bottomRadius,
@@ -74,28 +175,43 @@ public struct NotchIslandView: View {
 
     // MARK: - Collapsed Notch Pill
 
-    private var collapsedContent: some View {
-        let showWings = viewModel.hasActiveAudio
-        let totalWidth = showWings
-            ? notchSize.width + (Self.collapsedWingWidth * 2)
-            : notchSize.width
+    private func collapsedContent(notchSize: CGSize, hasPhysicalNotch: Bool, showWings: Bool) -> some View {
+        let totalWidth = Self.collapsedWidth(notchSize: notchSize, hasActiveAudio: showWings)
 
         return HStack(spacing: 0) {
             if showWings {
                 collapsedLeftWing
                     .frame(width: Self.collapsedWingWidth, height: notchSize.height)
+                    .transition(.opacity.combined(with: .scale(scale: 0.75)))
             }
 
-            Color.clear
+            if !hasPhysicalNotch && !showWings {
+                HStack(spacing: 6) {
+                    Image(systemName: "waveform.circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color.cyan.gradient)
+                    Text("My-Sound")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
                 .frame(width: notchSize.width, height: notchSize.height)
+            } else {
+                Color.clear
+                    .frame(width: notchSize.width, height: notchSize.height)
+            }
 
             if showWings {
-                EqualizerBarsView(isAnimating: viewModel.hasActiveAudio && !isExpanded)
-                    .frame(width: Self.collapsedWingWidth, height: notchSize.height)
+                EqualizerBarsView(
+                    isAnimating: viewModel.hasActiveAudio && !presentation.isExpanded,
+                    isMuted: !viewModel.isAnyUnmuted
+                )
+                .frame(width: Self.collapsedWingWidth, height: notchSize.height)
+                .transition(.opacity.combined(with: .scale(scale: 0.75)))
             }
         }
         .frame(width: totalWidth, height: notchSize.height)
         .contentShape(Rectangle())
+        .pointingHandCursor()
         .onTapGesture {
             onExpand()
         }
@@ -108,30 +224,31 @@ public struct NotchIslandView: View {
            let url = (mediaTab.artworkUrl ?? mediaTab.favIconUrl).flatMap(SafeFaviconValidator.sanitizedURL) {
             SafeFaviconImage(url: url) {
                 Image(systemName: "music.note")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(.cyan)
             }
-            .frame(width: 18, height: 18)
+            .frame(width: 16, height: 16)
+            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         } else if let appIcon = viewModel.primaryActiveAppIcon {
             Image(nsImage: appIcon)
                 .resizable()
                 .interpolation(.high)
                 .aspectRatio(contentMode: .fit)
-                .frame(width: 18, height: 18)
+                .frame(width: 16, height: 16)
                 .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
         } else {
             Image(systemName: "waveform")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.green)
+                .font(.system(size: 10.5, weight: .semibold))
+                .foregroundStyle(.cyan)
         }
     }
 
     // MARK: - Expanded Dynamic Island
 
-    private var expandedContent: some View {
+    private func expandedContent(notchSize: CGSize, hasPhysicalNotch: Bool) -> some View {
         VStack(spacing: 0) {
             Color.clear
-                .frame(height: hasPhysicalNotch ? max(10, notchSize.height) : 8)
+                .frame(height: hasPhysicalNotch ? max(10, notchSize.height) : 10)
 
             headerBar
                 .padding(.horizontal, 16)
@@ -155,20 +272,20 @@ public struct NotchIslandView: View {
             }
 
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 12) {
+                LazyVStack(alignment: .leading, spacing: 11) {
                     appsSection
                     tabsSection
                 }
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
             }
-            .frame(minHeight: 150, maxHeight: 280)
+            .frame(height: Self.idealScrollHeight(for: viewModel))
 
             Divider().overlay(Color.white.opacity(0.08))
 
             footerBar
                 .padding(.horizontal, 16)
-                .padding(.vertical, 9)
+                .padding(.vertical, 8)
         }
         .frame(width: Self.expandedWidth)
     }
@@ -177,12 +294,18 @@ public struct NotchIslandView: View {
         HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Image(systemName: "slider.horizontal.3")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 11.5, weight: .semibold))
                     .foregroundStyle(.white)
                     .frame(width: 22, height: 22)
                     .background(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(Color.accentColor.gradient)
+                            .fill(
+                                LinearGradient(
+                                    colors: [Color.cyan, Color.blue],
+                                    startPoint: .topLeading,
+                                    endPoint: .bottomTrailing
+                                )
+                            )
                     )
 
                 Text("My-Sound")
@@ -201,7 +324,7 @@ public struct NotchIslandView: View {
                 .padding(.vertical, 2)
                 .background(
                     RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.08))
+                        .fill(Color.white.opacity(0.09))
                 )
                 .help("Atajo global para mostrar/ocultar desde cualquier escritorio")
 
@@ -210,10 +333,9 @@ public struct NotchIslandView: View {
             } label: {
                 Image(systemName: viewModel.isAnyUnmuted ? "speaker.slash" : "speaker.wave.2")
                     .font(.system(size: 11.5, weight: .medium))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
+                    .contentTransition(.symbolEffect(.replace))
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
             .disabled(!viewModel.hasControllableItems)
             .keyboardShortcut("m", modifiers: .command)
             .help(viewModel.isAnyUnmuted ? "Silenciar todo (⌘M)" : "Reactivar todo (⌘M)")
@@ -223,10 +345,8 @@ public struct NotchIslandView: View {
             } label: {
                 Image(systemName: "arrow.clockwise")
                     .font(.system(size: 11.5, weight: .medium))
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
             .keyboardShortcut("r", modifiers: .command)
             .help("Actualizar canales (⌘R)")
 
@@ -234,10 +354,8 @@ public struct NotchIslandView: View {
                 Image(systemName: "chevron.up")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .frame(width: 22, height: 22)
-                    .contentShape(Rectangle())
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
             .help("Ocultar isla (Esc)")
         }
     }
@@ -256,7 +374,11 @@ public struct NotchIslandView: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 3)
-        .background(Capsule().fill(Color.white.opacity(0.08)))
+        .background(
+            Capsule()
+                .fill(Color.white.opacity(0.08))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.10), lineWidth: 0.6))
+        )
         .help(info.helpText)
     }
 
@@ -281,28 +403,35 @@ public struct NotchIslandView: View {
         }
     }
 
-    // MARK: - Media Control Strip
+    // MARK: - Media Control Hero Strip
 
     private func mediaControlStrip(for tab: BrowserTab) -> some View {
         let artworkURL = (tab.artworkUrl ?? tab.favIconUrl).flatMap(SafeFaviconValidator.sanitizedURL)
         let title = (tab.mediaTitle?.isEmpty == false ? tab.mediaTitle : nil) ?? tab.title
         let subtitle = (tab.mediaArtist?.isEmpty == false ? tab.mediaArtist : nil) ?? tab.displayDomain ?? tab.browserName
         let playing = tab.isPlaying ?? tab.audible
+        let mediaTabs = viewModel.mediaTabs
+        let currentIdx = mediaTabs.firstIndex(where: { $0.id == tab.id }).map { $0 + 1 } ?? 1
 
         return VStack(spacing: 7) {
             HStack(spacing: 10) {
                 SafeFaviconImage(url: artworkURL) {
                     Image(systemName: "play.rectangle.fill")
                         .font(.system(size: 17))
-                        .foregroundStyle(.white.opacity(0.75))
+                        .foregroundStyle(.white.opacity(0.8))
                         .frame(width: 36, height: 36)
                         .background(
                             RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                .fill(Color.white.opacity(0.1))
+                                .fill(Color.white.opacity(0.10))
                         )
                 }
                 .frame(width: 36, height: 36)
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .onTapGesture {
+                    viewModel.focusTab(tab: tab)
+                }
+                .pointingHandCursor()
+                .help("Ir a esta pestaña en \(tab.browserName)")
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(title)
@@ -319,17 +448,44 @@ public struct NotchIslandView: View {
                 }
                 .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-                HStack(spacing: 4) {
-                    Button {
-                        viewModel.seekTab(tab: tab, deltaSeconds: -10)
-                    } label: {
-                        Image(systemName: "gobackward.10")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                if mediaTabs.count > 1 {
+                    HStack(spacing: 2) {
+                        Button {
+                            viewModel.cycleMediaTab(offset: -1)
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .buttonStyle(GlassIconButtonStyle(size: 18, cornerRadius: 5))
+                        .help("Reproductor anterior")
+
+                        Text("\(currentIdx)/\(mediaTabs.count)")
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 2)
+
+                        Button {
+                            viewModel.cycleMediaTab(offset: 1)
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 9, weight: .bold))
+                        }
+                        .buttonStyle(GlassIconButtonStyle(size: 18, cornerRadius: 5))
+                        .help("Siguiente reproductor")
                     }
-                    .buttonStyle(.plain)
-                    .help("Retroceder 10 s")
+                }
+
+                HStack(spacing: 4) {
+                    if tab.supportsSeekControls {
+                        Button {
+                            viewModel.seekTab(tab: tab, deltaSeconds: -10)
+                        } label: {
+                            Image(systemName: "gobackward.10")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(GlassIconButtonStyle(size: 26, cornerRadius: 8))
+                        .help("Retroceder 10 s")
+                    }
 
                     Button {
                         viewModel.toggleTabPlayPause(tab: tab)
@@ -337,33 +493,32 @@ public struct NotchIslandView: View {
                         Image(systemName: playing ? "pause.fill" : "play.fill")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(.black)
+                            .contentTransition(.symbolEffect(.replace))
                             .frame(width: 28, height: 28)
-                            .background(Circle().fill(Color.white))
+                            .background(Circle().fill(Color.white.opacity(0.94)))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GlassIconButtonStyle(size: 28, cornerRadius: 14))
                     .help(playing ? "Pausar sin salir de tu escritorio" : "Reproducir")
 
-                    Button {
-                        viewModel.seekTab(tab: tab, deltaSeconds: 10)
-                    } label: {
-                        Image(systemName: "goforward.10")
-                            .font(.system(size: 12.5, weight: .medium))
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                    if tab.supportsSeekControls {
+                        Button {
+                            viewModel.seekTab(tab: tab, deltaSeconds: 10)
+                        } label: {
+                            Image(systemName: "goforward.10")
+                                .font(.system(size: 12, weight: .medium))
+                        }
+                        .buttonStyle(GlassIconButtonStyle(size: 26, cornerRadius: 8))
+                        .help("Adelantar 10 s")
                     }
-                    .buttonStyle(.plain)
-                    .help("Adelantar 10 s")
 
                     Button {
                         viewModel.focusTab(tab: tab)
                     } label: {
                         Image(systemName: "arrow.up.right.square")
-                            .font(.system(size: 11.5))
+                            .font(.system(size: 11))
                             .foregroundStyle(.secondary)
-                            .frame(width: 22, height: 26)
-                            .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(GlassIconButtonStyle(size: 24, cornerRadius: 7))
                     .help("Ir a esta pestaña en \(tab.browserName)")
                 }
             }
@@ -378,13 +533,19 @@ public struct NotchIslandView: View {
                     GeometryReader { geo in
                         ZStack(alignment: .leading) {
                             Capsule()
-                                .fill(Color.white.opacity(0.16))
+                                .fill(Color.white.opacity(0.14))
                             Capsule()
-                                .fill(Color.white.opacity(0.85))
+                                .fill(
+                                    LinearGradient(
+                                        colors: [Color.cyan, Color.white.opacity(0.95)],
+                                        startPoint: .leading,
+                                        endPoint: .trailing
+                                    )
+                                )
                                 .frame(width: max(4, geo.size.width * progress))
                         }
                     }
-                    .frame(height: 3)
+                    .frame(height: 3.5)
 
                     Text(Self.formatDuration(duration))
                         .font(.system(size: 9.5, design: .monospaced))
@@ -394,7 +555,7 @@ public struct NotchIslandView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
-        .background(Color.white.opacity(0.04))
+        .background(Color.white.opacity(0.045))
     }
 
     // MARK: - Banners & Sections
@@ -422,6 +583,7 @@ public struct NotchIslandView: View {
             }
             .buttonStyle(.borderedProminent)
             .controlSize(.small)
+            .pointingHandCursor()
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
@@ -496,6 +658,9 @@ public struct NotchIslandView: View {
                             onTogglePlayPause: {
                                 viewModel.toggleTabPlayPause(tab: tab)
                             },
+                            onSeekBy: { delta in
+                                viewModel.seekTab(tab: tab, deltaSeconds: delta)
+                            },
                             onFocusTab: {
                                 viewModel.focusTab(tab: tab)
                             }
@@ -521,7 +686,7 @@ public struct NotchIslandView: View {
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
-                    .background(Capsule().fill(Color.white.opacity(0.1)))
+                    .background(Capsule().fill(Color.white.opacity(0.10)))
             }
             Spacer()
         }
@@ -546,18 +711,15 @@ public struct NotchIslandView: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 9)
-        .background(
-            RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .fill(Color.white.opacity(0.05))
-        )
+        .glassCard(cornerRadius: 10)
     }
 
     private var footerBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             Button("Restablecer todo") {
                 viewModel.resetAll()
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassPillButtonStyle())
             .font(.system(size: 11, weight: .medium))
             .disabled(!viewModel.hasControllableItems)
             .keyboardShortcut("0", modifiers: .command)
@@ -566,7 +728,7 @@ public struct NotchIslandView: View {
             Button("Permisos") {
                 viewModel.openSystemAudioPermissions()
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassPillButtonStyle())
             .font(.system(size: 11))
             .foregroundStyle(.secondary)
 
@@ -575,7 +737,7 @@ public struct NotchIslandView: View {
             Button("Salir") {
                 NSApplication.shared.terminate(nil)
             }
-            .buttonStyle(.borderless)
+            .buttonStyle(GlassPillButtonStyle())
             .font(.system(size: 11, weight: .medium))
             .foregroundStyle(.secondary)
             .keyboardShortcut("q", modifiers: .command)
@@ -596,13 +758,14 @@ public struct NotchIslandView: View {
     }
 }
 
-/// Lightweight 3-bar audio equalizer animation that pauses completely when idle or expanded.
+/// Smooth 4-bar cyan/blue/mint waveform visualizer that pauses cleanly when idle or muted.
 private struct EqualizerBarsView: View {
     let isAnimating: Bool
+    let isMuted: Bool
 
     var body: some View {
-        if isAnimating {
-            TimelineView(.animation(minimumInterval: 1.0 / 15.0)) { context in
+        if isAnimating && !isMuted {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { context in
                 bars(time: context.date.timeIntervalSinceReferenceDate)
             }
         } else {
@@ -611,13 +774,19 @@ private struct EqualizerBarsView: View {
     }
 
     private func bars(time: TimeInterval) -> some View {
-        HStack(spacing: 2.5) {
-            ForEach(0..<3, id: \.self) { index in
-                let phase = time * (4.2 + Double(index) * 1.1) + Double(index) * 1.4
-                let normalized = isAnimating ? (0.35 + 0.65 * (0.5 + 0.5 * sin(phase))) : 0.45
+        HStack(spacing: 2) {
+            ForEach(0..<4, id: \.self) { index in
+                let phase = time * (4.6 + Double(index) * 1.15) + Double(index) * 1.3
+                let normalized = (isAnimating && !isMuted) ? (0.30 + 0.70 * (0.5 + 0.5 * sin(phase))) : 0.25
                 Capsule()
-                    .fill(Color.green)
-                    .frame(width: 2.5, height: 4 + CGFloat(normalized) * 9)
+                    .fill(
+                        LinearGradient(
+                            colors: isMuted ? [.gray, .gray.opacity(0.6)] : [Color.cyan, Color.mint],
+                            startPoint: .bottom,
+                            endPoint: .top
+                        )
+                    )
+                    .frame(width: 2.2, height: 3.5 + CGFloat(normalized) * 9.5)
             }
         }
     }
