@@ -1,0 +1,327 @@
+import CoreAudio
+import Foundation
+import os
+
+/// Errors thrown by CoreAudio property inspection and process-tap lifecycle operations.
+public enum CoreAudioError: Error, LocalizedError, Sendable, Equatable {
+    case osStatus(OSStatus, operation: String)
+    case unexpectedPropertySize(selector: AudioObjectPropertySelector, expected: Int, actual: Int)
+    case missingDefaultOutputDevice
+    case missingDeviceUID(AudioDeviceID)
+    case tapCreationFailed(OSStatus)
+    case aggregateDeviceCreationFailed(OSStatus)
+    case ioProcCreationFailed(OSStatus)
+    case ioProcStartFailed(OSStatus)
+    case gainStateAllocationFailed
+    case unsupportedOSVersion
+
+    public var errorDescription: String? {
+        switch self {
+        case let .osStatus(status, operation):
+            return "\(operation) failed with OSStatus \(status) (\(CoreAudioHelpers.formatOSStatus(status)))"
+        case let .unexpectedPropertySize(selector, expected, actual):
+            return "Unexpected size for property '\(CoreAudioHelpers.fourCC(selector))': expected \(expected) bytes, got \(actual)"
+        case .missingDefaultOutputDevice:
+            return "No default audio output device is currently available."
+        case let .missingDeviceUID(deviceID):
+            return "Unable to resolve persistent UID for AudioDeviceID \(deviceID)."
+        case let .tapCreationFailed(status):
+            return "AudioHardwareCreateProcessTap failed with OSStatus \(status) (\(CoreAudioHelpers.formatOSStatus(status)))"
+        case let .aggregateDeviceCreationFailed(status):
+            return "AudioHardwareCreateAggregateDevice failed with OSStatus \(status) (\(CoreAudioHelpers.formatOSStatus(status)))"
+        case let .ioProcCreationFailed(status):
+            return "AudioDeviceCreateIOProcIDWithBlock failed with OSStatus \(status) (\(CoreAudioHelpers.formatOSStatus(status)))"
+        case let .ioProcStartFailed(status):
+            return "AudioDeviceStart failed with OSStatus \(status) (\(CoreAudioHelpers.formatOSStatus(status)))"
+        case .gainStateAllocationFailed:
+            return "Failed to allocate native atomic gain state."
+        case .unsupportedOSVersion:
+            return "CoreAudio process tapping requires macOS 14.2 or newer."
+        }
+    }
+}
+
+/// Low-level, leak-free CoreAudio property lookup and hardware query utilities.
+enum CoreAudioHelpers {
+    static let systemObjectID = AudioObjectID(kAudioObjectSystemObject)
+    static let unknownObjectID = AudioObjectID(kAudioObjectUnknown)
+
+    static func propertyAddress(
+        selector: AudioObjectPropertySelector,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        element: AudioObjectPropertyElement = kAudioObjectPropertyElementMain
+    ) -> AudioObjectPropertyAddress {
+        AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
+            mElement: element
+        )
+    }
+
+    static func hasProperty(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress
+    ) -> Bool {
+        var mutableAddress = address
+        return AudioObjectHasProperty(objectID, &mutableAddress)
+    }
+
+    static func getPropertyDataSize(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress
+    ) throws -> UInt32 {
+        var size: UInt32 = 0
+        var mutableAddress = address
+        let status = AudioObjectGetPropertyDataSize(
+            objectID,
+            &mutableAddress,
+            0,
+            nil,
+            &size
+        )
+        guard status == noErr else {
+            throw CoreAudioError.osStatus(
+                status,
+                operation: "AudioObjectGetPropertyDataSize(\(fourCC(address.mSelector)))"
+            )
+        }
+        return size
+    }
+
+    /// Reads a fixed-size scalar CoreAudio property (`UInt32`, `pid_t`, `AudioObjectID`, `AudioDeviceID`, etc.).
+    static func getPropertyData<T>(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        as type: T.Type = T.self
+    ) throws -> T {
+        let expectedSize = MemoryLayout<T>.size
+        let reportedSize = try getPropertyDataSize(objectID, address: address)
+        guard Int(reportedSize) == expectedSize else {
+            throw CoreAudioError.unexpectedPropertySize(
+                selector: address.mSelector,
+                expected: expectedSize,
+                actual: Int(reportedSize)
+            )
+        }
+
+        var size = reportedSize
+        var mutableAddress = address
+        let rawBuffer = UnsafeMutableRawPointer.allocate(
+            byteCount: expectedSize,
+            alignment: MemoryLayout<T>.alignment
+        )
+        defer { rawBuffer.deallocate() }
+
+        let status = AudioObjectGetPropertyData(
+            objectID,
+            &mutableAddress,
+            0,
+            nil,
+            &size,
+            rawBuffer
+        )
+        guard status == noErr else {
+            throw CoreAudioError.osStatus(
+                status,
+                operation: "AudioObjectGetPropertyData(\(fourCC(address.mSelector)))"
+            )
+        }
+        return rawBuffer.load(as: T.self)
+    }
+
+    /// Reads a variable-length array CoreAudio property (e.g. `[AudioObjectID]`).
+    static func getPropertyDataArray<T>(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress,
+        as elementType: T.Type = T.self
+    ) throws -> [T] {
+        let reportedSize = try getPropertyDataSize(objectID, address: address)
+        let stride = MemoryLayout<T>.stride
+        guard reportedSize > 0, stride > 0 else {
+            return []
+        }
+
+        let capacity = Int(reportedSize) / stride
+        guard capacity > 0 else {
+            return []
+        }
+
+        var actualSize = reportedSize
+        var mutableAddress = address
+        return try Array<T>(unsafeUninitializedCapacity: capacity) { buffer, initializedCount in
+            guard let baseAddress = buffer.baseAddress else {
+                initializedCount = 0
+                return
+            }
+            let status = AudioObjectGetPropertyData(
+                objectID,
+                &mutableAddress,
+                0,
+                nil,
+                &actualSize,
+                baseAddress
+            )
+            guard status == noErr else {
+                initializedCount = 0
+                throw CoreAudioError.osStatus(
+                    status,
+                    operation: "AudioObjectGetPropertyDataArray(\(fourCC(address.mSelector)))"
+                )
+            }
+            initializedCount = Swift.min(capacity, Int(actualSize) / stride)
+        }
+    }
+
+    /// Reads a CFString property via `Unmanaged<CFString>` + `.takeRetainedValue()` to guarantee zero leaks or over-releases.
+    static func getPropertyString(
+        _ objectID: AudioObjectID,
+        address: AudioObjectPropertyAddress
+    ) throws -> String? {
+        var unmanagedString: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        var mutableAddress = address
+
+        let status = withUnsafeMutablePointer(to: &unmanagedString) { pointer in
+            AudioObjectGetPropertyData(
+                objectID,
+                &mutableAddress,
+                0,
+                nil,
+                &size,
+                pointer
+            )
+        }
+        guard status == noErr else {
+            throw CoreAudioError.osStatus(
+                status,
+                operation: "AudioObjectGetPropertyData(CFString:\(fourCC(address.mSelector)))"
+            )
+        }
+        return unmanagedString?.takeRetainedValue() as String?
+    }
+
+    static func defaultOutputDeviceID() throws -> AudioDeviceID {
+        let deviceID = try getPropertyData(
+            systemObjectID,
+            address: propertyAddress(selector: kAudioHardwarePropertyDefaultOutputDevice),
+            as: AudioDeviceID.self
+        )
+        guard deviceID != unknownObjectID else {
+            throw CoreAudioError.missingDefaultOutputDevice
+        }
+        return deviceID
+    }
+
+    static func deviceUID(for deviceID: AudioDeviceID) throws -> String {
+        guard let uid = try getPropertyString(
+            deviceID,
+            address: propertyAddress(selector: kAudioDevicePropertyDeviceUID)
+        ), !uid.isEmpty else {
+            throw CoreAudioError.missingDeviceUID(deviceID)
+        }
+        return uid
+    }
+
+    static func defaultOutputDeviceUID() throws -> (deviceID: AudioDeviceID, uid: String) {
+        let deviceID = try defaultOutputDeviceID()
+        let uid = try deviceUID(for: deviceID)
+        return (deviceID, uid)
+    }
+
+    static func processObjectList() throws -> [AudioObjectID] {
+        try getPropertyDataArray(
+            systemObjectID,
+            address: propertyAddress(selector: kAudioHardwarePropertyProcessObjectList),
+            as: AudioObjectID.self
+        )
+    }
+
+    static func fourCC(_ value: UInt32) -> String {
+        let bytes: [UInt8] = [
+            UInt8((value >> 24) & 0xFF),
+            UInt8((value >> 16) & 0xFF),
+            UInt8((value >> 8) & 0xFF),
+            UInt8(value & 0xFF)
+        ]
+        if bytes.allSatisfy({ $0 >= 0x20 && $0 <= 0x7E }),
+           let string = String(bytes: bytes, encoding: .ascii) {
+            return string
+        }
+        return String(format: "0x%08X", value)
+    }
+
+    static func formatOSStatus(_ status: OSStatus) -> String {
+        fourCC(UInt32(bitPattern: status))
+    }
+
+    /// Executes `work` synchronously on `queue` without deadlocking if already running on `queue`.
+    static func syncOnQueue<T>(
+        _ queue: DispatchQueue,
+        key: DispatchSpecificKey<UInt8>,
+        _ work: () throws -> T
+    ) rethrows -> T {
+        if DispatchQueue.getSpecific(key: key) != nil {
+            return try work()
+        }
+        return try queue.sync(execute: work)
+    }
+}
+
+/// Thread-safe multi-subscriber AsyncStream broadcaster that immediately emits the latest snapshot upon subscription.
+final class StateBroadcaster<Value: Sendable>: @unchecked Sendable {
+    private struct Box {
+        var currentValue: Value
+        var continuations: [UUID: AsyncStream<Value>.Continuation] = [:]
+    }
+
+    private let lock: OSAllocatedUnfairLock<Box>
+
+    init(initialValue: Value) {
+        self.lock = OSAllocatedUnfairLock(initialState: Box(currentValue: initialValue))
+    }
+
+    deinit {
+        let active = lock.withLock { box -> [AsyncStream<Value>.Continuation] in
+            let list = Array(box.continuations.values)
+            box.continuations.removeAll()
+            return list
+        }
+        for continuation in active {
+            continuation.finish()
+        }
+    }
+
+    var currentValue: Value {
+        lock.withLock { $0.currentValue }
+    }
+
+    func stream() -> AsyncStream<Value> {
+        let subscriberID = UUID()
+        return AsyncStream(bufferingPolicy: .bufferingNewest(64)) { continuation in
+            let snapshot = lock.withLock { box in
+                box.continuations[subscriberID] = continuation
+                return box.currentValue
+            }
+            continuation.yield(snapshot)
+            continuation.onTermination = { [weak self] _ in
+                self?.removeSubscriber(id: subscriberID)
+            }
+        }
+    }
+
+    func send(_ value: Value) {
+        let targets = lock.withLock { box -> [AsyncStream<Value>.Continuation] in
+            box.currentValue = value
+            return Array(box.continuations.values)
+        }
+        for continuation in targets {
+            continuation.yield(value)
+        }
+    }
+
+    private func removeSubscriber(id: UUID) {
+        lock.withLock { box in
+            _ = box.continuations.removeValue(forKey: id)
+        }
+    }
+}
