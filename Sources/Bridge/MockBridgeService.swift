@@ -71,25 +71,23 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     public func setSimulatedTabs(_ tabs: [BrowserTab]) {
         lock.lock()
         self.tabs = tabs
-        tabBroadcaster.send(tabs)
         lock.unlock()
+        tabBroadcaster.send(tabs)
     }
 
     public func setSimulatedConnectionState(_ state: BridgeConnectionState) {
-        lock.lock()
         connectionStateBroadcaster.send(state)
-        lock.unlock()
     }
 
     public func setSimulatedSafariStatus(_ status: SafariBridgeStatus) {
-        lock.lock()
         safariStatusBroadcaster.send(status)
-        lock.unlock()
     }
 
     public func start() throws {
         lock.lock()
-        if connectionStateBroadcaster.latestValue == .stopped {
+        let currentState = connectionStateBroadcaster.latestValue
+        lock.unlock()
+        if currentState == .stopped {
             let targetState: BridgeConnectionState = if case .stopped = initialConnectionState {
                 .listening(port: 48921, connectedClients: 0)
             } else {
@@ -97,15 +95,14 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
             }
             connectionStateBroadcaster.send(targetState)
         }
-        lock.unlock()
     }
 
     public func stop() {
         lock.lock()
         tabs = []
+        lock.unlock()
         tabBroadcaster.send([])
         connectionStateBroadcaster.send(.stopped)
-        lock.unlock()
     }
 
     public func setTabVolume(clientId: String, tabId: Int, gain: Float) {
@@ -225,12 +222,16 @@ public final class MockBridgeService: BridgeServiceProtocol, @unchecked Sendable
     ) {
         lock.lock()
         actions.append(recorded)
+        var snapshot: [BrowserTab]?
         if let index = tabs.firstIndex(where: { $0.clientId == clientId && $0.tabId == tabId }) {
             var updated = tabs[index]
             transform(&updated)
             tabs[index] = updated
-            tabBroadcaster.send(tabs)
+            snapshot = tabs
         }
         lock.unlock()
+        if let snapshot {
+            tabBroadcaster.send(snapshot)
+        }
     }
 }
