@@ -1,6 +1,6 @@
 # My-Sound
 
-Mezclador nativo para **macOS (14.2+)** con **Isla Dinámica Liquid Glass integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps, **por pestaña en Safari** de forma nativa (JXA + Web Audio) y **por pestaña de navegador Chromium** mediante extensión Manifest V3 + Web Audio API, con controles **Play / Pause / ±10s** por pestaña y salto directo a pestaña.
+Mezclador nativo para **macOS (14.2+)** incluye **Isla Dinámica Liquid Glass integrada en el notch** y barra de menú (`LSUIElement = true`) que controla el volumen y amplificación (hasta **200%**) **por aplicación** usando Core Audio Process Taps, **por pestaña en Safari** de forma nativa (JXA + Web Audio) y **por pestaña de navegador Chromium** mediante extensión Manifest V3 + Web Audio API, con controles **Play / Pause / ±10s** por pestaña y salto directo a pestaña.
 
 ---
 
